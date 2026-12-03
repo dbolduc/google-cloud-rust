@@ -317,6 +317,9 @@ impl Builder {
     /// Sets the target principal. This is required when using `from_source_credentials`.
     /// Target principal is the email of the service account to impersonate.
     ///
+    /// Any value set here overrides a `service_account_impersonation_url` value from the
+    /// input `impersonated_service_account` JSON.
+    ///
     /// # Example
     /// ```
     /// # use google_cloud_auth::credentials::impersonated;
@@ -667,14 +670,13 @@ impl Builder {
     /// [IAM signBlob API]: https://cloud.google.com/iam/docs/reference/credentials/rest/v1/projects.serviceAccounts/signBlob
     pub fn build_signer(self) -> BuildResult<crate::signer::Signer> {
         let iam_endpoint = self.iam_endpoint_override.clone();
-        let source = self.source.clone();
-        if let BuilderSource::FromJson(json) = source
-            && let Some(signer) = build_signer_from_json(json.clone())?
+        let impersonation_url = self.resolve_impersonation_url()?;
+        let client_email = impersonation_url.client_email()?;
+        if let BuilderSource::FromJson(json) = &self.source
+            && let Some(signer) = build_signer_from_json(json.clone(), client_email.clone())?
         {
             return Ok(signer);
         }
-        let impersonation_url = self.resolve_impersonation_url()?;
-        let client_email = impersonation_url.client_email()?;
         let creds = self.build()?;
         let signer = crate::signer::iam::IamSigner::new(client_email, creds, iam_endpoint);
         Ok(crate::signer::Signer {
@@ -691,7 +693,12 @@ impl Builder {
     )> {
         let components = match self.source {
             BuilderSource::FromJson(json) => {
-                build_components_from_json(json, self.universe_domain.as_deref())?
+                let mut components =
+                    build_components_from_json(json, self.universe_domain.as_deref())?;
+                if let Some(url) = self.service_account_impersonation_url {
+                    components.service_account_impersonation_url = url;
+                }
+                components
             }
             BuilderSource::FromCredentials(source_credentials) => {
                 build_components_from_credentials(
@@ -724,10 +731,15 @@ impl Builder {
     }
 
     fn resolve_impersonation_url(&self) -> BuildResult<ImpersonationUrl> {
-        match self.source.clone() {
+        match &self.source {
             BuilderSource::FromJson(json) => {
-                let config = config_from_json(json)?;
-                Ok(ImpersonationUrl::exact(config.service_account_impersonation_url))
+                let config = config_from_json(json.clone())?;
+                Ok(self
+                    .service_account_impersonation_url
+                    .clone()
+                    .unwrap_or_else(|| {
+                        ImpersonationUrl::exact(config.service_account_impersonation_url)
+                    }))
             }
             BuilderSource::FromCredentials(_) => {
                 self.service_account_impersonation_url.clone().ok_or_else(|| {
@@ -814,13 +826,15 @@ pub(crate) fn build_components_from_json(
 // Check if the source credentials is a service account and if so, build a signer from it.
 // Service account signers can do signing locally, which is more efficient than using the
 // remote/API based signer.
-fn build_signer_from_json(json: Value) -> BuildResult<Option<crate::signer::Signer>> {
+fn build_signer_from_json(
+    json: Value,
+    client_email: String,
+) -> BuildResult<Option<crate::signer::Signer>> {
     use crate::credentials::service_account::ServiceAccountKey;
     use crate::signer::service_account::ServiceAccountSigner;
 
     let config = config_from_json(json)?;
 
-    let client_email = extract_client_email(&config.service_account_impersonation_url)?;
     let source_credential_type = extract_credential_type(&config.source_credentials)?;
     if source_credential_type == "service_account" {
         let service_account_key =
@@ -2350,6 +2364,38 @@ mod tests {
         Ok(())
     }
 
+    #[test_case(None, None, None, "googleapis.com"; "default universe")]
+    #[test_case(None, None, Some("my-tpc.com"), "my-tpc.com"; "builder universe override")]
+    #[test_case(Some("outer-tpc.com"), None, None, "outer-tpc.com"; "outer json universe")]
+    #[test_case(None, Some(Some("source-tpc.com")), None, "source-tpc.com"; "source json universe")]
+    #[test_case(Some("outer-tpc.com"), None, Some("builder-tpc.com"), "builder-tpc.com"; "builder overrides outer json")]
+    #[tokio::test]
+    async fn json_builder_with_target_principal_overrides_impersonation_url(
+        outer_ud: Option<&str>,
+        source_ud: Option<Option<&str>>,
+        builder_ud: Option<&str>,
+        expected_ud: &str,
+    ) -> TestResult {
+        let target = "override@example.iam.gserviceaccount.com";
+        let mut json = impersonated_json(outer_ud, source_ud);
+        json["service_account_impersonation_url"] =
+            json!("https://custom.example.com/non-standard");
+        let mut builder = Builder::new(json).with_target_principal(target);
+        if let Some(ud) = builder_ud {
+            builder = builder.with_universe_domain(ud);
+        }
+
+        let (token_provider, _, _) = builder.build_components()?;
+        let url = token_provider.inner.access_token_url().await?;
+        assert_eq!(
+            url,
+            format!(
+                "https://iamcredentials.{expected_ud}/v1/projects/-/serviceAccounts/{target}:generateAccessToken"
+            )
+        );
+        Ok(())
+    }
+
     #[tokio::test]
     #[parallel]
     async fn credential_full_with_quota_project_from_json() -> TestResult {
@@ -2761,7 +2807,7 @@ mod tests {
         let server = Server::run();
         server.expect(
             Expectation::matching(request::method_path("POST", "/token"))
-                .times(2..)
+                .times(3..)
                 .respond_with(json_encoded(json!({
                     "access_token": "test-user-account-token",
                     "expires_in": 3600,
@@ -2776,7 +2822,7 @@ mod tests {
                 "POST",
                 "/v1/projects/-/serviceAccounts/test-principal:generateAccessToken",
             ))
-            .times(2)
+            .times(3)
             .respond_with(json_encoded(json!({
                 "accessToken": "test-impersonated-token",
                 "expireTime": expire_time
@@ -2794,7 +2840,7 @@ mod tests {
                     "Bearer test-impersonated-token"
                 ))),
             ])
-            .times(2)
+            .times(3)
             .respond_with(json_encoded(json!({
                 "signedBlob": BASE64_STANDARD.encode("signed_blob"),
             }))),
@@ -2825,11 +2871,25 @@ mod tests {
         let impersonated_credential = json!({
             "type": "impersonated_service_account",
             "service_account_impersonation_url": impersonation_url,
-            "source_credentials": user_credential,
+            "source_credentials": user_credential.clone(),
         });
         let builder_from_json = Builder::new(impersonated_credential);
 
-        for builder in [builder_from_source, builder_from_json] {
+        // Test builder from JSON with target principal override
+        let overridden_credential = json!({
+            "type": "impersonated_service_account",
+            "service_account_impersonation_url": "https://custom.example.com/non-standard",
+            "source_credentials": user_credential,
+        });
+        let builder_from_json_override = Builder::new(overridden_credential)
+            .with_target_principal("test-principal")
+            .with_impersonation_endpoint(endpoint);
+
+        for builder in [
+            builder_from_source,
+            builder_from_json,
+            builder_from_json_override,
+        ] {
             let iam_endpoint = server
                 .url("/")
                 .to_string()
@@ -2866,7 +2926,7 @@ mod tests {
             "source_credentials": service_account.clone(),
         });
 
-        let signer = Builder::new(impersonated_credential).build_signer()?;
+        let signer = Builder::new(impersonated_credential.clone()).build_signer()?;
 
         let client_email = signer.client_email().await?;
         assert_eq!(client_email, "test-principal");
@@ -2877,6 +2937,14 @@ mod tests {
         let inner_signer = service_account_key.signer().unwrap();
         let inner_result = inner_signer.sign(b"test")?;
         assert_eq!(result.as_ref(), inner_result);
+
+        let overridden_signer = Builder::new(impersonated_credential)
+            .with_target_principal("override-principal")
+            .build_signer()?;
+        assert_eq!(
+            overridden_signer.client_email().await?,
+            "override-principal"
+        );
 
         Ok(())
     }
@@ -2920,7 +2988,7 @@ mod tests {
         let server = Server::run();
         server.expect(
             Expectation::matching(request::method_path("POST", "/token"))
-                .times(2..)
+                .times(3..)
                 .respond_with(json_encoded(json!({
                     "access_token": "test-user-account-token",
                     "expires_in": 3600,
@@ -2935,7 +3003,7 @@ mod tests {
                 "POST",
                 "/v1/projects/-/serviceAccounts/test-principal:generateAccessToken",
             ))
-            .times(2)
+            .times(3)
             .respond_with(json_encoded(json!({
                 "accessToken": "test-impersonated-token",
                 "expireTime": expire_time
@@ -2953,7 +3021,7 @@ mod tests {
                     "Bearer test-impersonated-token"
                 ))),
             ])
-            .times(2)
+            .times(3)
             .respond_with(json_encoded(json!({
                 "locations": ["us-central1", "us-east1"],
                 "encodedLocations": "0x1234"
@@ -2983,11 +3051,25 @@ mod tests {
         let impersonated_credential = json!({
             "type": "impersonated_service_account",
             "service_account_impersonation_url": impersonation_url,
-            "source_credentials": user_credential,
+            "source_credentials": user_credential.clone(),
         });
         let builder_from_json = Builder::new(impersonated_credential);
 
-        for builder in [builder_from_source, builder_from_json] {
+        // Test builder from JSON with target principal override
+        let overridden_credential = json!({
+            "type": "impersonated_service_account",
+            "service_account_impersonation_url": "https://custom.example.com/non-standard",
+            "source_credentials": user_credential,
+        });
+        let builder_from_json_override = Builder::new(overridden_credential)
+            .with_target_principal("test-principal")
+            .with_impersonation_endpoint(endpoint);
+
+        for builder in [
+            builder_from_source,
+            builder_from_json,
+            builder_from_json_override,
+        ] {
             let iam_endpoint = server
                 .url("/")
                 .to_string()
