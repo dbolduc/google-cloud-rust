@@ -12,13 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::constants::TRUST_BOUNDARY_HEADER;
+use crate::constants::{DEFAULT_UNIVERSE_DOMAIN, TRUST_BOUNDARY_HEADER};
 use crate::credentials::EntityTag;
 use crate::credentials::{
     AccessToken, AccessTokenCredentialsProvider, CacheableResource, CredentialsProvider, dynamic,
 };
 use crate::mds::client::Client as MDSClient;
-use crate::universe_domain::is_default_universe_domain;
 use crate::{Result, errors};
 use google_cloud_gax::Result as GaxResult;
 use google_cloud_gax::backoff_policy::BackoffPolicy;
@@ -422,7 +421,7 @@ where
             return Err(errors::non_retryable_from_str("credentials dropped"));
         };
         let universe_domain = credentials.try_universe_domain().await?;
-        if !is_default_universe_domain(universe_domain.as_deref()) {
+        if universe_domain.as_deref() != Some(DEFAULT_UNIVERSE_DOMAIN) {
             return Ok(None);
         }
         let Some(url) = self.url.as_ref() else {
@@ -455,7 +454,7 @@ where
             return Err(errors::non_retryable_from_str("credentials dropped"));
         };
         let universe_domain = credentials.try_universe_domain().await?;
-        if !is_default_universe_domain(universe_domain.as_deref()) {
+        if universe_domain.as_deref() != Some(DEFAULT_UNIVERSE_DOMAIN) {
             return Ok(None);
         }
 
@@ -1393,6 +1392,64 @@ pub(crate) mod tests {
         };
         let err = mds_provider.fetch_access_boundary().await.unwrap_err();
         assert!(err.is_transient(), "{err:?}");
+    }
+
+    #[tokio::test]
+    #[parallel]
+    async fn test_access_boundary_providers_skip_when_universe_domain_is_none() -> TestResult {
+        #[derive(Debug)]
+        struct NoUniverseCredentials;
+
+        impl CredentialsProvider for NoUniverseCredentials {
+            async fn headers(
+                &self,
+                _extensions: Extensions,
+            ) -> Result<CacheableResource<HeaderMap>> {
+                unreachable!()
+            }
+
+            async fn try_universe_domain(&self) -> Result<Option<String>> {
+                Ok(None)
+            }
+        }
+
+        impl AccessTokenCredentialsProvider for NoUniverseCredentials {
+            async fn access_token(&self) -> Result<AccessToken> {
+                unreachable!()
+            }
+        }
+
+        let server = Server::run();
+        server.expect(
+            Expectation::matching(any())
+                .times(0)
+                .respond_with(status_code(500)),
+        );
+        let endpoint = server
+            .url("/")
+            .to_string()
+            .trim_end_matches('/')
+            .to_string();
+
+        let creds = Arc::new(NoUniverseCredentials);
+
+        let iam_provider = IAMAccessBoundaryProvider {
+            credentials: Arc::downgrade(&creds),
+            url: Some(server.url("/allowedLocations").to_string()),
+        };
+        let val = iam_provider.fetch_access_boundary().await?;
+        assert!(val.is_none(), "{val:?}");
+
+        let mds_provider = MDSAccessBoundaryProvider {
+            credentials: Arc::downgrade(&creds),
+            mds_client: MDSClient::new(Some(endpoint.clone())),
+            iam_endpoint_override: Some(endpoint),
+            url: OnceLock::new(),
+        };
+        let val = mds_provider.fetch_access_boundary().await?;
+        assert!(val.is_none(), "{val:?}");
+
+        Ok(())
     }
 
     #[tokio::test(start_paused = true)]

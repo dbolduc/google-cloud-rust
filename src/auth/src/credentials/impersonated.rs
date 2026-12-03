@@ -3010,6 +3010,56 @@ mod tests {
 
     #[tokio::test]
     #[parallel]
+    #[cfg(google_cloud_unstable_trust_boundaries)]
+    async fn e2e_access_boundary_skipped_for_non_default_or_none_universe() -> TestResult {
+        #[derive(Debug)]
+        struct NoUniverseCredentials;
+
+        impl crate::credentials::CredentialsProvider for NoUniverseCredentials {
+            async fn headers(
+                &self,
+                _extensions: Extensions,
+            ) -> Result<CacheableResource<HeaderMap>> {
+                unreachable!()
+            }
+
+            async fn try_universe_domain(&self) -> Result<Option<String>> {
+                Ok(None)
+            }
+        }
+
+        let server = Server::run();
+        server.expect(
+            Expectation::matching(any())
+                .times(0)
+                .respond_with(status_code(500)),
+        );
+        let iam_endpoint = server
+            .url("/")
+            .to_string()
+            .trim_end_matches('/')
+            .to_string();
+
+        // Impersonated JSON with a non-default top-level universe_domain.
+        let non_default_creds =
+            Builder::new(impersonated_json(Some("my-custom-universe.com"), None))
+                .maybe_iam_endpoint_override(Some(iam_endpoint.clone()))
+                .build_credentials()?;
+        non_default_creds.wait_for_boundary().await;
+
+        // Impersonated credentials whose source returns Ok(None) for try_universe_domain().
+        let no_universe_creds =
+            Builder::from_source_credentials(Credentials::from(NoUniverseCredentials))
+                .with_target_principal("test-principal")
+                .maybe_iam_endpoint_override(Some(iam_endpoint))
+                .build_credentials()?;
+        no_universe_creds.wait_for_boundary().await;
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[parallel]
     async fn test_impersonated_access_token_custom_universe_domain() -> TestResult {
         let server = Server::run();
         let universe_domain = "my-custom-universe.com".to_string();
