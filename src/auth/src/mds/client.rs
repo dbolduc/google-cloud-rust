@@ -45,19 +45,36 @@ pub(crate) struct MDSTokenResponse {
     pub(crate) token_type: String,
 }
 
+const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 const INVALID_METADATA_FLAVOR_MSG: &str =
     "response missing or invalid Metadata-Flavor: Google header";
 
 impl Client {
     /// Creates a new client for the Metadata Service.
     pub(crate) fn new(endpoint_override: Option<String>) -> Self {
+        Self::new_with_timeouts(
+            endpoint_override,
+            DEFAULT_CONNECT_TIMEOUT,
+            DEFAULT_REQUEST_TIMEOUT,
+        )
+    }
+
+    fn new_with_timeouts(
+        endpoint_override: Option<String>,
+        connect_timeout: Duration,
+        request_timeout: Duration,
+    ) -> Self {
         let (endpoint, is_default_endpoint) = Self::resolve_endpoint(endpoint_override);
         let endpoint = endpoint.trim_end_matches('/').to_string();
         // Reuse a single HTTP client configured to bypass environment proxies (so link-local
-        // metadata traffic is never routed through HTTP_PROXY/ALL_PROXY) and disable redirects.
+        // metadata traffic is never routed through HTTP_PROXY/ALL_PROXY), disable redirects,
+        // and bound connect/request durations so stalled endpoints do not hang indefinitely.
         let http_client = ReqwestClient::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(connect_timeout)
+            .timeout(request_timeout)
             .build()
             .expect("statically configured MDS HTTP client builder should not fail");
 
@@ -143,7 +160,7 @@ impl Client {
                 let req = request
                     .try_clone()
                     .expect("client libraries only create builders where `try_clone()` succeeds");
-                let response = req.send().await.map_err(GaxError::io)?;
+                let response = req.send().await.map_err(Self::map_send_error)?;
 
                 let response =
                     Self::check_response_status(response, error_message_str.clone()).await?;
@@ -169,6 +186,16 @@ impl Client {
         Ok(response)
     }
 
+    fn map_send_error(err: reqwest::Error) -> GaxError {
+        if err.is_connect() {
+            GaxError::connect(err)
+        } else if err.is_timeout() {
+            GaxError::timeout(err)
+        } else {
+            GaxError::io(err)
+        }
+    }
+
     async fn check_response_status(
         response: reqwest::Response,
         error_message: String,
@@ -176,10 +203,7 @@ impl Client {
         let status = response.status();
         if !status.is_success() {
             let err_headers = response.headers().clone();
-            let err_payload = response
-                .bytes()
-                .await
-                .map_err(|e| GaxError::transport(err_headers.clone(), e))?;
+            let err_payload = response.bytes().await.map_err(Self::map_send_error)?;
             return Err(GaxError::http(
                 status.as_u16(),
                 err_headers,
@@ -254,7 +278,7 @@ impl AccessTokenRequest {
             // Decoding errors are not transient. Typically they indicate a badly
             // configured MDS endpoint, or DNS redirecting the request to a random
             // server, e.g., ISPs that redirect unknown services to HTTP.
-            CredentialsError::from_source(!e.is_decode(), e)
+            CredentialsError::from_source(is_transient_body_error(&e), e)
         })?;
 
         Ok(Token {
@@ -298,7 +322,7 @@ impl IdTokenRequest {
         let token = response
             .text()
             .await
-            .map_err(|e| CredentialsError::from_source(!e.is_decode(), e))?;
+            .map_err(|e| CredentialsError::from_source(is_transient_body_error(&e), e))?;
 
         Ok(token)
     }
@@ -320,7 +344,7 @@ impl EmailRequest {
         let email = response
             .text()
             .await
-            .map_err(|e| CredentialsError::from_source(!e.is_decode(), e))?;
+            .map_err(|e| CredentialsError::from_source(is_transient_body_error(&e), e))?;
 
         Ok(email)
     }
@@ -373,7 +397,7 @@ impl UniverseDomainRequest {
         let universe_domain = response
             .text()
             .await
-            .map_err(|e| CredentialsError::from_source(!e.is_decode(), e))?;
+            .map_err(|e| CredentialsError::from_source(is_transient_body_error(&e), e))?;
 
         let universe_domain = universe_domain.trim();
         if universe_domain.is_empty() {
@@ -385,6 +409,18 @@ impl UniverseDomainRequest {
 
         Ok(universe_domain.to_string())
     }
+}
+
+fn is_transient_body_error(err: &reqwest::Error) -> bool {
+    use std::error::Error as _;
+    if err.is_timeout() || !err.is_decode() {
+        return true;
+    }
+    // reqwest wraps body transport errors (such as timeouts or dropped connections)
+    // in a decode error whose source is a `reqwest::Error` with `is_body() == true`.
+    err.source()
+        .and_then(|s| s.downcast_ref::<reqwest::Error>())
+        .is_some_and(|e| e.is_body())
 }
 
 fn has_google_metadata_flavor(headers: &http::HeaderMap) -> bool {
@@ -415,7 +451,8 @@ fn has_google_metadata_flavor_error(err: &CredentialsError) -> bool {
 mod tests {
     use super::*;
     use crate::credentials::tests::{
-        get_mock_auth_retry_policy, get_mock_backoff_policy, get_mock_retry_throttler,
+        find_source_error, get_mock_auth_retry_policy, get_mock_backoff_policy,
+        get_mock_retry_throttler,
     };
     use crate::mds::test_helpers::{mds_json, mds_status};
     use crate::mds::{MDS_DEFAULT_URI, MDS_UNIVERSE_DOMAIN_URI};
@@ -423,6 +460,8 @@ mod tests {
     use httptest::{Expectation, Server, matchers::*, responders::*};
     use scoped_env::ScopedEnv;
     use serial_test::{parallel, serial};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
 
     type TestResult = anyhow::Result<()>;
 
@@ -849,6 +888,116 @@ mod tests {
 
         let email = client.email().send().await?;
         assert_eq!(email, "test@example.com");
+        Ok(())
+    }
+
+    async fn spawn_stalled_server(
+        first_prefix: &'static [u8],
+        second_body: Option<&'static str>,
+    ) -> anyhow::Result<(
+        std::net::SocketAddr,
+        tokio::sync::oneshot::Sender<()>,
+        tokio::task::JoinHandle<()>,
+    )> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let server = tokio::spawn(async move {
+            let mut stalled = None;
+            if let Ok((mut socket, _)) = listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = socket.read(&mut buf).await;
+                if !first_prefix.is_empty() {
+                    let _ = socket.write_all(first_prefix).await;
+                    let _ = socket.flush().await;
+                }
+                stalled = Some(socket);
+            }
+            if let Some(body) = second_body
+                && let Ok((mut socket, _)) = listener.accept().await
+            {
+                let mut buf = [0u8; 1024];
+                let _ = socket.read(&mut buf).await;
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nMetadata-Flavor: Google\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+                let _ = socket.flush().await;
+            }
+            let _ = done_rx.await;
+            drop(stalled);
+        });
+
+        Ok((addr, done_tx, server))
+    }
+
+    #[tokio::test]
+    #[parallel]
+    async fn test_request_timeout_on_stalled_server() -> TestResult {
+        let cases: &[(&[u8], bool)] = &[
+            (b"", true),
+            (
+                b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 100\r\n\r\n",
+                true,
+            ),
+            (
+                b"HTTP/1.1 200 OK\r\nMetadata-Flavor: Google\r\nContent-Length: 100\r\n\r\n",
+                false,
+            ),
+        ];
+
+        for &(prefix, expect_gax_timeout) in cases {
+            let (addr, done_tx, server) = spawn_stalled_server(prefix, None).await?;
+            let client = Client::new_with_timeouts(
+                Some(format!("http://{addr}")),
+                Duration::from_millis(250),
+                Duration::from_millis(250),
+            );
+            let err = client.email().send().await.unwrap_err();
+            let _ = done_tx.send(());
+            let _ = server.await;
+
+            assert!(err.is_transient(), "{err:?}");
+            if expect_gax_timeout {
+                let gax_err = find_source_error::<GaxError>(&err).expect("should wrap GaxError");
+                assert!(gax_err.is_timeout(), "{gax_err:?}");
+            }
+            let req_err =
+                find_source_error::<reqwest::Error>(&err).expect("should wrap reqwest error");
+            assert!(req_err.is_timeout(), "{req_err:?}");
+        }
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[parallel]
+    async fn test_universe_domain_timeout_retries_and_succeeds() -> TestResult {
+        let (addr, done_tx, server) =
+            spawn_stalled_server(b"", Some("my-universe-domain.com")).await?;
+        let client = Client::new_with_timeouts(
+            Some(format!("http://{addr}")),
+            Duration::from_millis(250),
+            Duration::from_millis(250),
+        );
+        let domain = client
+            .universe_domain()
+            .with_retry_policy(
+                Aip194Strict
+                    .continue_on_client_timeout()
+                    .with_attempt_limit(2)
+                    .into(),
+            )
+            .with_backoff_policy(get_mock_backoff_policy().into())
+            .with_retry_throttler(get_mock_retry_throttler().into())
+            .send()
+            .await?;
+        let _ = done_tx.send(());
+        let _ = server.await;
+
+        assert_eq!(domain, "my-universe-domain.com");
         Ok(())
     }
 }
