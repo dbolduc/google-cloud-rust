@@ -238,7 +238,7 @@ impl<T> CredentialsWithAccessBoundary<T>
 where
     T: dynamic::AccessTokenCredentialsProvider + 'static,
 {
-    pub(crate) fn new(credentials: T, access_boundary_url: Option<String>) -> Self {
+    pub(crate) fn new(credentials: T, access_boundary_url: String) -> Self {
         let credentials = Arc::new(credentials);
 
         let provider = IAMAccessBoundaryProvider {
@@ -406,7 +406,7 @@ where
     T: dynamic::AccessTokenCredentialsProvider + 'static,
 {
     credentials: Weak<T>,
-    url: Option<String>,
+    url: String,
 }
 
 #[async_trait::async_trait]
@@ -425,10 +425,7 @@ where
         {
             return Ok(None);
         }
-        let Some(url) = self.url.as_ref() else {
-            return Ok(None); // No URL means no access boundary
-        };
-        let client = AccessBoundaryClient::new(credentials, url.clone());
+        let client = AccessBoundaryClient::new(credentials, self.url.clone());
         client.fetch().await
     }
 }
@@ -620,6 +617,13 @@ pub(crate) fn service_account_lookup_url(
     format!("{iam_endpoint}/v1/projects/-/serviceAccounts/{email}/allowedLocations")
 }
 
+fn is_valid_segment(s: &str) -> bool {
+    !s.is_empty()
+        && !matches!(s, "." | "..")
+        && !s.contains(['?', '#', '\\'])
+        && !s.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
 pub(crate) fn external_account_lookup_url(
     audience: &str,
     iam_endpoint_override: Option<&str>,
@@ -641,27 +645,33 @@ pub(crate) fn external_account_lookup_url(
             "projects",
             project,
             "locations",
-            "global",
+            location,
             "workloadIdentityPools",
             pool,
             "providers",
             provider,
-        ] if !project.is_empty() && !pool.is_empty() && !provider.is_empty() => Some(format!(
-            "{}/v1/projects/{}/locations/global/workloadIdentityPools/{}/allowedLocations",
-            iam_endpoint, project, pool
-        )),
+        ] if is_valid_segment(project)
+            && is_valid_segment(location)
+            && is_valid_segment(pool)
+            && is_valid_segment(provider) =>
+        {
+            Some(format!(
+                "{iam_endpoint}/v1/projects/{project}/locations/{location}/workloadIdentityPools/{pool}/allowedLocations"
+            ))
+        }
         // Workforce Pool
         [
             "locations",
-            "global",
+            location,
             "workforcePools",
             pool,
             "providers",
             provider,
-        ] if !pool.is_empty() && !provider.is_empty() => Some(format!(
-            "{}/v1/locations/global/workforcePools/{}/allowedLocations",
-            iam_endpoint, pool
-        )),
+        ] if is_valid_segment(location) && is_valid_segment(pool) && is_valid_segment(provider) => {
+            Some(format!(
+                "{iam_endpoint}/v1/locations/{location}/workforcePools/{pool}/allowedLocations"
+            ))
+        }
         _ => None,
     }
 }
@@ -722,10 +732,15 @@ pub(crate) mod tests {
     #[test_case("https://iam.googleapis.com/projects/p1/locations/global/workloadIdentityPools/pool1/providers/prov1", Some("https://iamcredentials.googleapis.com/v1/projects/p1/locations/global/workloadIdentityPools/pool1/allowedLocations"), None; "workload_https_prefix")]
     #[test_case("/projects/p1/locations/global/workloadIdentityPools/pool1/providers/prov1", Some("https://iamcredentials.googleapis.com/v1/projects/p1/locations/global/workloadIdentityPools/pool1/allowedLocations"), None; "workload_slash_prefix")]
     #[test_case("projects/p1/locations/global/workloadIdentityPools/pool1/providers/prov1", Some("https://iamcredentials.googleapis.com/v1/projects/p1/locations/global/workloadIdentityPools/pool1/allowedLocations"), None; "workload_no_prefix")]
+    #[test_case("//iam.googleapis.com/projects/p1/locations/us-east1/workloadIdentityPools/pool1/providers/prov1", Some("https://iamcredentials.googleapis.com/v1/projects/p1/locations/us-east1/workloadIdentityPools/pool1/allowedLocations"), None; "workload_regional_location")]
     #[test_case("//iam.googleapis.com/locations/global/workforcePools/pool1/providers/prov1", Some("https://iamcredentials.googleapis.com/v1/locations/global/workforcePools/pool1/allowedLocations"), None; "workforce_full_prefix")]
     #[test_case("https://iam.googleapis.com/locations/global/workforcePools/pool1/providers/prov1", Some("https://iamcredentials.googleapis.com/v1/locations/global/workforcePools/pool1/allowedLocations"), None; "workforce_https_prefix")]
     #[test_case("/locations/global/workforcePools/pool1/providers/prov1", Some("https://iamcredentials.googleapis.com/v1/locations/global/workforcePools/pool1/allowedLocations"), None; "workforce_slash_prefix")]
     #[test_case("locations/global/workforcePools/pool1/providers/prov1", Some("https://iamcredentials.googleapis.com/v1/locations/global/workforcePools/pool1/allowedLocations"), None; "workforce_no_prefix")]
+    #[test_case("//iam.googleapis.com/locations/eu/workforcePools/pool1/providers/prov1", Some("https://iamcredentials.googleapis.com/v1/locations/eu/workforcePools/pool1/allowedLocations"), None; "workforce_regional_location")]
+    #[test_case("projects/p1/locations/../workloadIdentityPools/pool1/providers/prov1", None, None; "dot_dot_location_fails")]
+    #[test_case("projects/p1/locations/global?x=1/workloadIdentityPools/pool1/providers/prov1", None, None; "query_in_location_fails")]
+    #[test_case("locations/us east1/workforcePools/pool1/providers/prov1", None, None; "whitespace_in_location_fails")]
     #[test_case("projects/p1/locations/global/workloadIdentityPools/pool1/providers/prov1/", None, None; "trailing_slash_fails")]
     #[test_case("projects/p1/locations/global/workloadIdentityPools/pool1/providers/prov1/extra", None, None; "extra_parts_fails")]
     #[test_case("projects/p1/locations/global/workloadIdentityPools/pool1", None, None; "missing_parts_fails")]
@@ -786,7 +801,7 @@ pub(crate) mod tests {
 
         let url = server.url("/allowedLocations").to_string();
 
-        let creds = CredentialsWithAccessBoundary::new(mock, Some(url));
+        let creds = CredentialsWithAccessBoundary::new(mock, url);
 
         // wait for the background task to fetch the access boundary.
         creds.wait_for_boundary().await;
@@ -1008,7 +1023,8 @@ pub(crate) mod tests {
                 data: headers,
             })
         });
-        let creds = CredentialsWithAccessBoundary::new(mock, None);
+        let creds = CredentialsWithAccessBoundary::new_no_op(mock);
+        assert!(creds.access_boundary.refresh_task.is_none());
 
         let cached_headers = creds.headers(Extensions::new()).await?;
         let token = get_token_from_headers(cached_headers.clone());
@@ -1357,7 +1373,7 @@ pub(crate) mod tests {
         mock.expect_universe_domain()
             .returning(|| Some("my-universe-domain.com".to_string()));
 
-        let creds = CredentialsWithAccessBoundary::new(mock, Some("http://localhost".to_string()));
+        let creds = CredentialsWithAccessBoundary::new(mock, "http://localhost".to_string());
 
         let cached_headers = creds.headers(Extensions::new()).await?;
         let token = get_token_from_headers(cached_headers.clone());
@@ -1435,7 +1451,7 @@ pub(crate) mod tests {
 
         let iam_provider = IAMAccessBoundaryProvider {
             credentials: Arc::downgrade(&creds),
-            url: Some("http://127.0.0.1:1/allowedLocations".to_string()),
+            url: "http://127.0.0.1:1/allowedLocations".to_string(),
         };
         let err = iam_provider.fetch_access_boundary().await.unwrap_err();
         assert!(err.is_transient(), "{err:?}");
@@ -1502,7 +1518,7 @@ pub(crate) mod tests {
         } else {
             let provider = IAMAccessBoundaryProvider {
                 credentials: weak_creds,
-                url: Some("http://localhost".to_string()),
+                url: "http://localhost".to_string(),
             };
             provider.fetch_access_boundary().await
         };
@@ -1563,7 +1579,7 @@ pub(crate) mod tests {
             CredentialsWithAccessBoundary::new_for_mds(mock, mds_client, Some(endpoint))
         } else {
             let url = server.url(allowed_locations_path).to_string();
-            CredentialsWithAccessBoundary::new(mock, Some(url))
+            CredentialsWithAccessBoundary::new(mock, url)
         };
         creds.wait_for_boundary().await;
         assert!(weak_sentinel.upgrade().is_some());
