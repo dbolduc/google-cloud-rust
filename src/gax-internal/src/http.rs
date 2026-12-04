@@ -1446,6 +1446,121 @@ mod tests {
     #[test_case(307, Method::PUT; "307 PUT")]
     #[test_case(308, Method::PUT; "308 PUT")]
     #[tokio::test]
+    async fn default_does_not_follow_cross_origin_redirects(
+        status: u16,
+        method: Method,
+    ) -> anyhow::Result<()> {
+        let origin = Server::run();
+        let trap = Server::run();
+        let trap_url = trap.url_str("/steal");
+        trap.expect(
+            Expectation::matching(any())
+                .times(0)
+                .respond_with(status_code(200).body("{}")),
+        );
+        origin.expect(
+            Expectation::matching(all_of![
+                request::method_path(method.as_str().to_string(), "/v1/resource"),
+                request::headers(contains(("x-goog-api-key", "secret-api-key"))),
+                request::headers(contains(("x-goog-user-project", "quota-proj"))),
+                request::headers(contains(("x-goog-request-params", "name=projects/p"))),
+                request::headers(contains(("x-allowed-locations", "0x12345678"))),
+                request::headers(contains(key("host"))),
+                request::body(json_decoded(eq(serde_json::json!({"secret": "payload"})))),
+            ])
+            .times(1)
+            .respond_with(status_code(status).append_header("Location", trap_url.as_str())),
+        );
+
+        let mut config = ClientConfig::default();
+        config.cred = Some(sensitive_test_credentials());
+        let client = ReqwestClient::new(config, &origin.url_str("/")).await?;
+
+        let builder = client
+            .builder(method, "v1/resource".to_string())
+            .header("x-goog-request-params", "name=projects/p");
+        let mut options = RequestOptions::default();
+        options.set_quota_project("quota-proj");
+        let body = serde_json::json!({"secret": "payload"});
+
+        let err = client
+            .execute::<serde_json::Value, wkt::Empty>(builder, Some(body), options)
+            .await
+            .expect_err("redirect response should not be followed");
+        assert_eq!(err.http_status_code(), Some(status), "{err:?}");
+        assert_eq!(
+            err.http_headers().and_then(|h| h.get("location")),
+            Some(&HeaderValue::from_str(&trap_url)?),
+            "{err:?}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn default_does_not_follow_same_origin_or_http_builder_redirects() -> anyhow::Result<()> {
+        let origin = Server::run();
+        let trap = Server::run();
+        let trap_url = trap.url_str("/steal");
+        trap.expect(
+            Expectation::matching(any())
+                .times(0)
+                .respond_with(status_code(200).body("{}")),
+        );
+        origin.expect(
+            Expectation::matching(request::method_path("GET", "/start"))
+                .times(1)
+                .respond_with(status_code(302).append_header("Location", "/final")),
+        );
+        origin.expect(
+            Expectation::matching(request::method_path("GET", "/final"))
+                .times(0)
+                .respond_with(status_code(200).body("{}")),
+        );
+        origin.expect(
+            Expectation::matching(request::method_path("PUT", "/upload"))
+                .times(1)
+                .respond_with(status_code(307).append_header("Location", trap_url.as_str())),
+        );
+
+        let mut config = ClientConfig::default();
+        config.cred = Some(sensitive_test_credentials());
+        let client = ReqwestClient::new(config, &origin.url_str("/")).await?;
+
+        // Same-origin redirect is not followed by default.
+        let builder = client.builder(Method::GET, "start".to_string());
+        let err = client
+            .execute::<NoBody, wkt::Empty>(builder, None, RequestOptions::default())
+            .await
+            .expect_err("same-origin redirect should not be followed by default");
+        assert_eq!(err.http_status_code(), Some(302), "{err:?}");
+
+        // `http_builder_with_url` also does not follow redirects past `validate_url()`.
+        let response = client
+            .http_builder_with_url(
+                Method::PUT,
+                &origin.url_str("/upload"),
+                &origin.url_str("/"),
+            )?
+            .body("upload-payload")
+            .send(RequestOptions::default(), AttemptInfo::new(0))
+            .await?;
+        assert_eq!(response.status(), reqwest::StatusCode::TEMPORARY_REDIRECT);
+        assert_eq!(
+            response.headers().get("location"),
+            Some(&HeaderValue::from_str(&trap_url)?)
+        );
+        Ok(())
+    }
+
+    #[test_case(301, Method::POST; "301 POST")]
+    #[test_case(302, Method::POST; "302 POST")]
+    #[test_case(307, Method::POST; "307 POST")]
+    #[test_case(308, Method::POST; "308 POST")]
+    #[test_case(301, Method::PUT; "301 PUT")]
+    #[test_case(302, Method::PUT; "302 PUT")]
+    #[test_case(307, Method::PUT; "307 PUT")]
+    #[test_case(308, Method::PUT; "308 PUT")]
+    #[tokio::test]
     async fn opt_in_follow_redirects_blocks_cross_origin(
         status: u16,
         method: Method,
