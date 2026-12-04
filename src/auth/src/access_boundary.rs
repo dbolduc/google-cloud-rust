@@ -269,6 +269,7 @@ where
         let provider = IAMAccessBoundaryProvider {
             credentials: Arc::downgrade(&credentials),
             url: access_boundary_url,
+            http_client: OnceLock::new(),
         };
         let access_boundary = Arc::new(AccessBoundary::new(provider));
         Self {
@@ -289,6 +290,7 @@ where
             mds_client,
             iam_endpoint_override,
             url: OnceLock::new(),
+            http_client: OnceLock::new(),
         };
         let access_boundary = Arc::new(AccessBoundary::new(provider));
         Self {
@@ -428,6 +430,22 @@ pub(crate) trait AccessBoundaryProvider: std::fmt::Debug + Send + Sync {
     async fn fetch_access_boundary(&self) -> Result<Option<String>>;
 }
 
+fn build_http_client() -> Result<Client> {
+    Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(FETCH_TIMEOUT)
+        .build()
+        .map_err(|e| errors::from_http_error(e, "failed to build access boundary HTTP client"))
+}
+
+fn get_or_init_http_client(cell: &OnceLock<Client>) -> Result<Client> {
+    if let Some(client) = cell.get() {
+        return Ok(client.clone());
+    }
+    let client = build_http_client()?;
+    Ok(cell.get_or_init(|| client).clone())
+}
+
 // default implementation that uses IAM Access Boundaries API
 #[derive(Debug)]
 struct IAMAccessBoundaryProvider<T>
@@ -436,6 +454,7 @@ where
 {
     credentials: Weak<T>,
     url: Option<String>,
+    http_client: OnceLock<Client>,
 }
 
 #[async_trait::async_trait]
@@ -454,7 +473,8 @@ where
         let Some(url) = self.url.as_ref() else {
             return Ok(None); // No URL means no access boundary
         };
-        let client = AccessBoundaryClient::new(credentials, url.clone());
+        let http_client = get_or_init_http_client(&self.http_client)?;
+        let client = AccessBoundaryClient::new(credentials, url.clone(), http_client);
         client.fetch().await
     }
 }
@@ -469,6 +489,7 @@ where
     mds_client: MDSClient,
     iam_endpoint_override: Option<String>,
     url: OnceLock<String>,
+    http_client: OnceLock<Client>,
 }
 
 #[async_trait::async_trait]
@@ -494,7 +515,8 @@ where
             url
         };
 
-        let client = AccessBoundaryClient::new(credentials, url);
+        let http_client = get_or_init_http_client(&self.http_client)?;
+        let client = AccessBoundaryClient::new(credentials, url, http_client);
         client.fetch().await
     }
 }
@@ -560,6 +582,7 @@ fn is_transient_access_boundary_error(error: &GaxError) -> bool {
 struct AccessBoundaryClient<T> {
     credentials: Arc<T>,
     url: String,
+    http_client: Client,
     retry_policy: Arc<dyn RetryPolicy>,
     backoff_policy: Arc<dyn BackoffPolicy>,
     retry_throttler: SharedRetryThrottler,
@@ -567,7 +590,7 @@ struct AccessBoundaryClient<T> {
 }
 
 impl<T> AccessBoundaryClient<T> {
-    fn new(credentials: Arc<T>, url: String) -> Self {
+    fn new(credentials: Arc<T>, url: String, http_client: Client) -> Self {
         let retry_policy = AccessBoundaryRetryPolicy.with_time_limit(FETCH_TIMEOUT);
         let backoff_policy = ExponentialBackoff::default();
         let retry_throttler = Arc::new(std::sync::Mutex::new(AdaptiveThrottler::default()));
@@ -575,6 +598,7 @@ impl<T> AccessBoundaryClient<T> {
         Self {
             credentials,
             url,
+            http_client,
             retry_policy: Arc::new(retry_policy),
             backoff_policy: Arc::new(backoff_policy),
             retry_throttler,
@@ -605,7 +629,7 @@ where
     }
 
     async fn fetch_with_retry(self) -> GaxResult<bytes::Bytes> {
-        let client = Client::new();
+        let client = self.http_client;
         let sleep = async |d| tokio::time::sleep(d).await;
 
         let creds = self.credentials;
@@ -852,6 +876,10 @@ pub(crate) mod tests {
 
     type TestResult = anyhow::Result<()>;
 
+    fn test_http_client() -> Client {
+        build_http_client().expect("test HTTP client builds")
+    }
+
     fn mock_bearer_credentials() -> MockCredentials {
         let mut mock = MockCredentials::new();
         mock.expect_headers().returning(|_extensions| {
@@ -1062,7 +1090,7 @@ pub(crate) mod tests {
             })
         });
         let url = server.url("/allowedLocations").to_string();
-        let client = AccessBoundaryClient::new(Arc::new(mock), url);
+        let client = AccessBoundaryClient::new(Arc::new(mock), url, test_http_client());
         let val = client.fetch().await?;
         assert!(val.is_none(), "{val:?}");
 
@@ -1092,7 +1120,7 @@ pub(crate) mod tests {
         });
 
         let url = server.url("/allowedLocations").to_string();
-        let mut client = AccessBoundaryClient::new(Arc::new(mock), url);
+        let mut client = AccessBoundaryClient::new(Arc::new(mock), url, test_http_client());
         client.retry_policy = Arc::new(AccessBoundaryRetryPolicy.with_attempt_limit(3));
         client.backoff_policy = Arc::new(test_backoff_policy());
         client.retry_throttler = Arc::new(std::sync::Mutex::new(get_mock_retry_throttler()));
@@ -1113,7 +1141,11 @@ pub(crate) mod tests {
             ))
         });
 
-        let client = AccessBoundaryClient::new(Arc::new(mock), "http://localhost".to_string());
+        let client = AccessBoundaryClient::new(
+            Arc::new(mock),
+            "http://localhost".to_string(),
+            test_http_client(),
+        );
         let err = client.fetch().await.unwrap_err();
         assert!(!err.is_transient(), "{err:?}");
     }
@@ -1618,7 +1650,8 @@ pub(crate) mod tests {
         );
 
         let url = server.url("/allowedLocations").to_string();
-        let mut client = AccessBoundaryClient::new(Arc::new(mock_bearer_credentials()), url);
+        let mut client =
+            AccessBoundaryClient::new(Arc::new(mock_bearer_credentials()), url, test_http_client());
         client.backoff_policy = Arc::new(test_backoff_policy());
         client.retry_throttler = Arc::new(std::sync::Mutex::new(get_mock_retry_throttler()));
         let val = client.fetch().await?;
@@ -1676,6 +1709,7 @@ pub(crate) mod tests {
             mds_client,
             iam_endpoint_override: None,
             url: OnceLock::new(),
+            http_client: OnceLock::new(),
         };
 
         let val = provider.fetch_access_boundary().await?;
@@ -1683,6 +1717,7 @@ pub(crate) mod tests {
             val.is_none(),
             "Expected None for non-default universe domain: {val:?}"
         );
+        assert!(provider.http_client.get().is_none());
 
         Ok(())
     }
@@ -1724,6 +1759,7 @@ pub(crate) mod tests {
         let iam_provider = IAMAccessBoundaryProvider {
             credentials: Arc::downgrade(&creds),
             url: Some("http://127.0.0.1:1/allowedLocations".to_string()),
+            http_client: OnceLock::new(),
         };
         let err = iam_provider.fetch_access_boundary().await.unwrap_err();
         assert!(err.is_transient(), "{err:?}");
@@ -1733,6 +1769,7 @@ pub(crate) mod tests {
             mds_client: MDSClient::new(Some("http://127.0.0.1:1".to_string())),
             iam_endpoint_override: None,
             url: OnceLock::new(),
+            http_client: OnceLock::new(),
         };
         let err = mds_provider.fetch_access_boundary().await.unwrap_err();
         assert!(err.is_transient(), "{err:?}");
@@ -1785,12 +1822,14 @@ pub(crate) mod tests {
                 mds_client: MDSClient::new(None),
                 iam_endpoint_override: None,
                 url: OnceLock::new(),
+                http_client: OnceLock::new(),
             };
             provider.fetch_access_boundary().await
         } else {
             let provider = IAMAccessBoundaryProvider {
                 credentials: weak_creds,
                 url: Some("http://localhost".to_string()),
+                http_client: OnceLock::new(),
             };
             provider.fetch_access_boundary().await
         };
@@ -1904,20 +1943,32 @@ pub(crate) mod tests {
     async fn fetch_does_not_retry_client_errors_or_malformed_json() {
         let secret = "sensitive-malformed-body";
         for (status, body) in [
+            (302, "redirect"),
             (400, "bad request"),
             (403, "forbidden"),
             (404, "not found"),
             (200, secret),
         ] {
             let server = Server::run();
+            let responder = if status == 302 {
+                status_code(302)
+                    .insert_header("Location", server.url("/redirected").to_string())
+                    .body(body)
+            } else {
+                status_code(status).body(body)
+            };
             server.expect(
                 Expectation::matching(request::method_path("GET", "/allowedLocations"))
                     .times(1)
-                    .respond_with(status_code(status).body(body)),
+                    .respond_with(responder),
             );
 
             let url = server.url("/allowedLocations").to_string();
-            let mut client = AccessBoundaryClient::new(Arc::new(mock_bearer_credentials()), url);
+            let mut client = AccessBoundaryClient::new(
+                Arc::new(mock_bearer_credentials()),
+                url,
+                test_http_client(),
+            );
             client.backoff_policy = Arc::new(test_backoff_policy());
             client.retry_throttler = Arc::new(std::sync::Mutex::new(get_mock_retry_throttler()));
 
@@ -1960,7 +2011,8 @@ pub(crate) mod tests {
         });
 
         let url = format!("http://{addr}/allowedLocations");
-        let mut client = AccessBoundaryClient::new(Arc::new(mock_bearer_credentials()), url);
+        let mut client =
+            AccessBoundaryClient::new(Arc::new(mock_bearer_credentials()), url, test_http_client());
         client.backoff_policy = Arc::new(test_backoff_policy());
         client.retry_throttler = Arc::new(std::sync::Mutex::new(get_mock_retry_throttler()));
 
@@ -1998,6 +2050,7 @@ pub(crate) mod tests {
         let mut client = AccessBoundaryClient::new(
             Arc::new(SlowCreds(calls.clone())),
             "http://127.0.0.1:1/allowedLocations".to_string(),
+            test_http_client(),
         );
         client.backoff_policy = Arc::new(test_backoff_policy());
         client.retry_throttler = Arc::new(std::sync::Mutex::new(get_mock_retry_throttler()));
@@ -2007,5 +2060,44 @@ pub(crate) mod tests {
         assert!(err.is_transient(), "{err:?}");
         assert_eq!(calls.load(Ordering::SeqCst), 6);
         assert_eq!(start.elapsed(), FETCH_TIMEOUT);
+    }
+
+    #[tokio::test]
+    #[parallel]
+    async fn provider_lazily_initializes_and_reuses_http_client() -> TestResult {
+        let server = Server::run();
+        server.expect(
+            Expectation::matching(request::method_path("GET", "/allowedLocations"))
+                .times(2)
+                .respond_with(json_encoded(json!({
+                    "encodedLocations": "0x123",
+                    "locations": ["us-east1"]
+                }))),
+        );
+
+        let mut mock = mock_bearer_credentials();
+        mock.expect_universe_domain().returning(|| None);
+        let mock = Arc::new(mock);
+
+        let provider = IAMAccessBoundaryProvider {
+            credentials: Arc::downgrade(&mock),
+            url: Some(server.url("/allowedLocations").to_string()),
+            http_client: OnceLock::new(),
+        };
+        assert!(provider.http_client.get().is_none());
+
+        assert_eq!(
+            provider.fetch_access_boundary().await?.as_deref(),
+            Some("0x123")
+        );
+        let first = provider.http_client.get().expect("initialized") as *const Client;
+
+        assert_eq!(
+            provider.fetch_access_boundary().await?.as_deref(),
+            Some("0x123")
+        );
+        let second = provider.http_client.get().expect("reused") as *const Client;
+        assert_eq!(first, second);
+        Ok(())
     }
 }
