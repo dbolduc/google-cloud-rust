@@ -446,7 +446,7 @@ mod tests {
                 crate::mds::MDS_DEFAULT_URI
             )))
             .times(..)
-            .respond_with(json_encoded(json!({
+            .respond_with(crate::mds::test_helpers::mds_json(json!({
                 "access_token": "custom-ud-token",
                 "expires_in": 3600,
                 "token_type": "Bearer",
