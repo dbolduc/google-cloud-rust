@@ -19,7 +19,7 @@ use crate::credentials::{CacheableResource, EntityTag};
 use crate::errors;
 use crate::token::{CachedTokenProvider, Token, TokenProvider};
 use http::Extensions;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex};
 use tokio::sync::watch;
 use tokio::time::{Duration, Instant, sleep};
 
@@ -49,7 +49,7 @@ struct RefreshHandle {
 
 struct TokenCacheInner {
     token_provider: Arc<dyn TokenProvider>,
-    refresh_task: OnceLock<RefreshHandle>,
+    refresh_task: Mutex<Option<RefreshHandle>>,
 }
 
 impl std::fmt::Debug for TokenCacheInner {
@@ -73,51 +73,79 @@ impl TokenCache {
         Self {
             inner: Arc::new(TokenCacheInner {
                 token_provider: Arc::new(inner),
-                refresh_task: OnceLock::new(),
+                refresh_task: Mutex::new(None),
             }),
         }
     }
 
-    fn receiver(&self) -> watch::Receiver<TokenState> {
-        self.inner
+    fn spawn_refresh_handle(&self) -> RefreshHandle {
+        let (tx_token, rx_token) = watch::channel::<TokenState>(None);
+        let handle =
+            tokio::spawn(refresh_task(self.inner.token_provider.clone(), tx_token)).abort_handle();
+        RefreshHandle {
+            rx_token,
+            _abort_guard: AbortOnDrop(handle),
+        }
+    }
+
+    fn receiver(&self) -> (watch::Receiver<TokenState>, bool) {
+        let mut guard = self
+            .inner
             .refresh_task
-            .get_or_init(|| {
-                let (tx_token, rx_token) = watch::channel::<TokenState>(None);
-                let handle =
-                    tokio::spawn(refresh_task(self.inner.token_provider.clone(), tx_token))
-                        .abort_handle();
-                RefreshHandle {
-                    rx_token,
-                    _abort_guard: AbortOnDrop(handle),
-                }
-            })
-            .rx_token
-            .clone()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(handle) = guard.as_ref() {
+            return (handle.rx_token.clone(), false);
+        }
+        let handle = self.spawn_refresh_handle();
+        let rx = handle.rx_token.clone();
+        *guard = Some(handle);
+        (rx, true)
+    }
+
+    fn respawn_if_same(
+        &self,
+        dead_rx: &watch::Receiver<TokenState>,
+    ) -> watch::Receiver<TokenState> {
+        let mut guard = self
+            .inner
+            .refresh_task
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(handle) = guard.as_ref()
+            && !handle.rx_token.same_channel(dead_rx)
+        {
+            return handle.rx_token.clone();
+        }
+        let handle = self.spawn_refresh_handle();
+        let rx = handle.rx_token.clone();
+        let old_handle = guard.replace(handle);
+        drop(guard);
+        drop(old_handle);
+        rx
     }
 
     async fn latest_token_and_entity_tag(&self) -> Result<(Token, EntityTag)> {
-        let mut rx = self.receiver();
-        let token_result = rx.borrow_and_update().clone();
-        if let Some(token_result) = token_result {
-            match token_result {
-                Ok((token, tag)) => match token.expires_at {
-                    None => Ok((token, tag)),
-                    Some(e) => {
-                        if e < Instant::now() {
-                            // Expired token, wait for refresh
-                            wait_for_next_token(rx).await
-                        } else {
-                            // valid token
-                            Ok((token, tag))
-                        }
-                    }
-                },
-                // An error in the result is still a valid result to propagate to the client library
-                Err(e) => Err(e),
-            }
-        } else {
-            wait_for_next_token(rx).await
+        let (mut rx, spawned) = self.receiver();
+        // Use `has_changed().is_err()` rather than `is_closed()` (added after the
+        // workspace's minimum `tokio` version); it checks whether all senders have
+        // been dropped without mutating `rx`'s seen version.
+        let closed_before_read = !spawned && rx.has_changed().is_err();
+        if let Some(result) = usable_token(rx.borrow_and_update().clone(), closed_before_read) {
+            return result;
         }
+
+        if closed_before_read {
+            rx = self.respawn_if_same(&rx);
+            // If another caller already respawned and the new task has already
+            // published a usable result, return it instead of waiting for a
+            // subsequent refresh.
+            if let Some(result) = usable_token(rx.borrow_and_update().clone(), false) {
+                return result;
+            }
+        }
+
+        wait_for_next_token(rx).await
     }
 }
 
@@ -129,6 +157,26 @@ impl CachedTokenProvider for TokenCache {
             Some(tag) if entity_tag.eq(tag) => Ok(CacheableResource::NotModified),
             _ => Ok(CacheableResource::New { entity_tag, data }),
         }
+    }
+}
+
+fn usable_token(
+    token_state: TokenState,
+    closed_before_read: bool,
+) -> Option<Result<(Token, EntityTag)>> {
+    match token_state {
+        Some(Ok((token, tag))) => match token.expires_at {
+            None => Some(Ok((token, tag))),
+            Some(e) if e < Instant::now() => None,
+            Some(_) => Some(Ok((token, tag))),
+        },
+        // `refresh_task` only exits intentionally on permanent errors. A closed
+        // channel holding a transient error means the task terminated abnormally
+        // (e.g., runtime shutdown) and should be respawned.
+        Some(Err(e)) if closed_before_read && e.is_transient() => None,
+        // An error in the result is still a valid result to propagate to the client library.
+        Some(Err(e)) => Some(Err(e)),
+        None => None,
     }
 }
 
@@ -249,7 +297,6 @@ mod tests {
     use google_cloud_gax::error::CredentialsError;
     use std::ops::{Add, Sub};
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::{Arc, Mutex};
     use tokio::time::{Duration, Instant};
 
     static TOKEN_VALID_DURATION: Duration = Duration::from_secs(3600);
@@ -1108,6 +1155,191 @@ mod tests {
         );
     }
 
+    #[test]
+    fn token_cache_is_send_and_sync() {
+        static_assertions::assert_impl_all!(TokenCache: Send, Sync);
+        fn assert_send<F: std::future::Future + Send>(_: F) {}
+        let cache = TokenCache::new(MockTokenProvider::new());
+        assert_send(cache.token(Extensions::new()));
+    }
+
+    #[test]
+    fn runtime_drop_and_reuse_respawns_refresh_task() -> TestResult {
+        let sentinel = Arc::new(());
+        let weak_sentinel = Arc::downgrade(&sentinel);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_for_mock = calls.clone();
+
+        let mut mock = MockTokenProvider::new();
+        mock.expect_token().times(2).returning(move || {
+            let _keep_alive = &sentinel;
+            let call = calls_for_mock.fetch_add(1, Ordering::SeqCst);
+            if call == 0 {
+                Ok(Token {
+                    token: "rt1-token".to_string(),
+                    token_type: "Bearer".to_string(),
+                    expires_at: Some(
+                        Instant::now()
+                            .checked_sub(Duration::from_secs(1))
+                            .expect("monotonic clock should be past 1s"),
+                    ),
+                    metadata: None,
+                })
+            } else {
+                Ok(Token {
+                    token: "rt2-token".to_string(),
+                    token_type: "Bearer".to_string(),
+                    expires_at: Some(Instant::now() + TOKEN_VALID_DURATION),
+                    metadata: None,
+                })
+            }
+        });
+
+        // Build TokenCache outside any Tokio runtime.
+        let cache = TokenCache::new(mock);
+
+        // Fetch initial token in rt1, then drop rt1 (killing the refresh task).
+        let rt1 = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()?;
+        let token1 = get_cached_token(rt1.block_on(cache.token(Extensions::new()))?)?;
+        assert_eq!(token1.token, "rt1-token");
+        drop(rt1);
+
+        // Reuse the same TokenCache in rt2 with concurrent callers; token1 is
+        // already expired so it must respawn a single refresh task and cleanly
+        // abort it when TokenCache is dropped.
+        let rt2 = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()?;
+        rt2.block_on(async move {
+            let (r1, r2) = tokio::join!(
+                cache.token(Extensions::new()),
+                cache.token(Extensions::new()),
+            );
+            assert_eq!(get_cached_token(r1?)?.token, "rt2-token");
+            assert_eq!(get_cached_token(r2?)?.token, "rt2-token");
+            assert_eq!(calls.load(Ordering::SeqCst), 2);
+            assert!(
+                weak_sentinel.upgrade().is_some(),
+                "respawned refresh task should stay alive while TokenCache exists"
+            );
+
+            drop(cache);
+            tokio::task::yield_now().await;
+            assert!(
+                weak_sentinel.upgrade().is_none(),
+                "respawned refresh task should be aborted when TokenCache is dropped"
+            );
+            TestResult::Ok(())
+        })?;
+        Ok(())
+    }
+
+    #[test]
+    fn runtime_drop_after_transient_error_recovers() -> TestResult {
+        let mut mock = MockTokenProvider::new();
+        mock.expect_token()
+            .times(1)
+            .return_once(|| Err(retryable_from_str("transient failure")));
+        mock.expect_token().times(1).return_once(|| {
+            Ok(Token {
+                token: "recovered-token".to_string(),
+                token_type: "Bearer".to_string(),
+                expires_at: None,
+                metadata: None,
+            })
+        });
+
+        let cache = TokenCache::new(mock);
+
+        let rt1 = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()?;
+        let err = rt1
+            .block_on(cache.token(Extensions::new()))
+            .expect_err("expected transient error in rt1");
+        assert!(err.is_transient(), "{err:?}");
+        drop(rt1);
+
+        let rt2 = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()?;
+        let token = get_cached_token(rt2.block_on(cache.token(Extensions::new()))?)?;
+        assert_eq!(token.token, "recovered-token");
+        Ok(())
+    }
+
+    #[test]
+    fn runtime_drop_after_permanent_error_does_not_respawn() -> TestResult {
+        let mut mock = MockTokenProvider::new();
+        mock.expect_token()
+            .times(1)
+            .return_once(|| Err(errors::non_retryable_from_str("permanent failure")));
+
+        let cache = TokenCache::new(mock);
+
+        let rt1 = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()?;
+        let err1 = rt1
+            .block_on(cache.token(Extensions::new()))
+            .expect_err("expected permanent error in rt1");
+        assert!(!err1.is_transient(), "{err1:?}");
+        drop(rt1);
+
+        // Reusing the cache in rt2 must return the cached permanent error without
+        // respawning or calling the provider again (enforced by `.times(1)`).
+        let rt2 = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()?;
+        let err2 = rt2
+            .block_on(cache.token(Extensions::new()))
+            .expect_err("expected cached permanent error in rt2");
+        assert!(!err2.is_transient(), "{err2:?}");
+        assert!(
+            format!("{err2}").contains("permanent failure"),
+            "unexpected error: {err2}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn respawn_if_same_deduplicates_concurrent_callers() -> TestResult {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let recovered = Token {
+            token: "single-respawn-token".to_string(),
+            token_type: "Bearer".to_string(),
+            expires_at: None,
+            metadata: None,
+        };
+        let provider = PanickingTokenProvider {
+            calls: calls.clone(),
+            responses: vec![None, Some(Ok(recovered.clone()))],
+        };
+
+        let cache = TokenCache::new(provider);
+
+        // First call panics, leaving the stored channel closed.
+        assert!(cache.token(Extensions::new()).await.is_err());
+        let (dead_rx, spawned) = cache.receiver();
+        assert!(!spawned);
+        assert!(dead_rx.has_changed().is_err());
+
+        // Simulate two callers that both observed `dead_rx` before either acquired
+        // the mutex: the first spawns a fresh task, and the second hits the
+        // `!same_channel(dead_rx)` path and reuses the newly spawned channel.
+        let rx_first = cache.respawn_if_same(&dead_rx);
+        let rx_second = cache.respawn_if_same(&dead_rx);
+        assert!(!rx_first.same_channel(&dead_rx));
+        assert!(rx_first.same_channel(&rx_second));
+
+        let got = get_cached_token(cache.token(Extensions::new()).await?)?;
+        assert_eq!(got, recovered);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        Ok(())
+    }
+
     #[derive(Debug)]
     struct PanickingTokenProvider {
         calls: Arc<AtomicUsize>,
@@ -1126,11 +1358,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn panicking_provider_returns_error() -> TestResult {
+    async fn panicking_provider_returns_error_and_recovers() -> TestResult {
         let calls = Arc::new(AtomicUsize::new(0));
+        let recovered = Token {
+            token: "recovered-after-panic".to_string(),
+            token_type: "Bearer".to_string(),
+            expires_at: None,
+            metadata: None,
+        };
+
         let provider = PanickingTokenProvider {
             calls: calls.clone(),
-            responses: vec![None],
+            responses: vec![None, None, Some(Ok(recovered.clone()))],
         };
 
         let cache = TokenCache::new(provider);
@@ -1145,11 +1384,62 @@ mod tests {
         assert!(r2.is_err(), "{r2:?}");
         assert_eq!(calls.load(Ordering::SeqCst), 1);
 
-        // Subsequent callers against the closed channel also receive an error
-        // instead of panicking.
+        // A subsequent call respawns once; if the provider panics again, it must
+        // return an error rather than spinning in an infinite respawn loop.
         let r3 = cache.token(Extensions::new()).await;
         assert!(r3.is_err(), "{r3:?}");
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        // Once the provider stops panicking, a subsequent call recovers cleanly.
+        let r4 = get_cached_token(cache.token(Extensions::new()).await?)?;
+        assert_eq!(r4, recovered);
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+
+        // Further calls reuse the recovered cached token.
+        let r5 = get_cached_token(cache.token(Extensions::new()).await?)?;
+        assert_eq!(r5, recovered);
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn background_refresh_panic_preserves_valid_token_and_recovers() -> TestResult {
+        let now = Instant::now();
+        let token1 = Token {
+            token: "initial-token".to_string(),
+            token_type: "Bearer".to_string(),
+            expires_at: Some(now + TOKEN_VALID_DURATION),
+            metadata: None,
+        };
+        let token2 = Token {
+            token: "recovered-token".to_string(),
+            token_type: "Bearer".to_string(),
+            expires_at: Some(now + 2 * TOKEN_VALID_DURATION),
+            metadata: None,
+        };
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let provider = PanickingTokenProvider {
+            calls: calls.clone(),
+            responses: vec![Some(Ok(token1.clone())), None, Some(Ok(token2.clone()))],
+        };
+
+        let cache = TokenCache::new(provider);
+        let got = get_cached_token(cache.token(Extensions::new()).await?)?;
+        assert_eq!(got, token1);
+
+        // Advance past the proactive refresh window (causing the background refresh
+        // task to panic), while token1 is still valid.
+        tokio::time::sleep(TOKEN_VALID_DURATION - NORMAL_REFRESH_SLACK + SHORT_REFRESH_SLACK).await;
+        let got = get_cached_token(cache.token(Extensions::new()).await?)?;
+        assert_eq!(got, token1);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        // Advance past token1 expiration; TokenCache should respawn and fetch token2.
+        tokio::time::sleep(NORMAL_REFRESH_SLACK).await;
+        let got = get_cached_token(cache.token(Extensions::new()).await?)?;
+        assert_eq!(got, token2);
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
         Ok(())
     }
 }
