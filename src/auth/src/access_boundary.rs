@@ -17,6 +17,7 @@ use crate::credentials::EntityTag;
 use crate::credentials::{
     AccessToken, AccessTokenCredentialsProvider, CacheableResource, CredentialsProvider, dynamic,
 };
+use crate::errors::CredentialsError;
 use crate::mds::client::Client as MDSClient;
 use crate::universe_domain::is_default_universe_domain;
 use crate::{Result, errors};
@@ -25,13 +26,17 @@ use google_cloud_gax::backoff_policy::BackoffPolicy;
 use google_cloud_gax::error::Error as GaxError;
 use google_cloud_gax::exponential_backoff::ExponentialBackoff;
 use google_cloud_gax::retry_loop_internal::retry_loop;
-use google_cloud_gax::retry_policy::{Aip194Strict, RetryPolicy, RetryPolicyExt};
-use google_cloud_gax::retry_throttler::{AdaptiveThrottler, RetryThrottlerArg};
+use google_cloud_gax::retry_policy::{RetryPolicy, RetryPolicyExt};
+use google_cloud_gax::retry_result::RetryResult;
+use google_cloud_gax::retry_state::RetryState;
+use google_cloud_gax::retry_throttler::{AdaptiveThrottler, SharedRetryThrottler};
 use http::header::AUTHORIZATION;
-use http::{Extensions, HeaderMap, HeaderValue};
+use http::{Extensions, HeaderMap, HeaderValue, StatusCode};
 use reqwest::Client;
 use std::clone::Clone;
 use std::fmt::Debug;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::{Arc, OnceLock, Weak};
 use tokio::sync::{Mutex, watch};
 use tokio::time::{Duration, Instant, sleep, sleep_until};
@@ -44,6 +49,10 @@ const DEFAULT_TTL: Duration = Duration::from_secs(6 * 60 * 60);
 const REFRESH_SLACK: Duration = Duration::from_secs(60 * 60);
 // Period to wait after an error: 15 minutes
 const COOLDOWN_INTERVAL: Duration = Duration::from_secs(15 * 60);
+// Total retry budget for a single lookup, including credential token fetch: 60 seconds
+const FETCH_TIMEOUT: Duration = Duration::from_secs(60);
+// Per-attempt timeout cap within the 60-second budget so stalled attempts can retry
+const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug)]
 struct AccessBoundary {
@@ -499,6 +508,51 @@ struct AllowedLocationsResponse {
     encoded_locations: String,
 }
 
+/// Retries only HTTP `500`, `502`, `503`, `504`, transient network/timeout
+/// errors, and transient pre-RPC authentication errors.
+#[derive(Clone, Debug)]
+struct AccessBoundaryRetryPolicy;
+
+impl RetryPolicy for AccessBoundaryRetryPolicy {
+    fn on_error(&self, state: &RetryState, error: GaxError) -> RetryResult {
+        if error.is_transient_and_before_rpc() {
+            return RetryResult::Continue(error);
+        }
+        if !state.idempotent {
+            return RetryResult::Permanent(error);
+        }
+        if error.is_timeout()
+            || error.is_io()
+            || error
+                .http_status_code()
+                .is_some_and(is_retryable_http_status)
+        {
+            return RetryResult::Continue(error);
+        }
+        RetryResult::Permanent(error)
+    }
+}
+
+fn is_retryable_http_status(code: u16) -> bool {
+    matches!(
+        StatusCode::from_u16(code),
+        Ok(StatusCode::INTERNAL_SERVER_ERROR
+            | StatusCode::BAD_GATEWAY
+            | StatusCode::SERVICE_UNAVAILABLE
+            | StatusCode::GATEWAY_TIMEOUT)
+    )
+}
+
+fn is_transient_access_boundary_error(error: &GaxError) -> bool {
+    error.is_transient_and_before_rpc()
+        || error.is_timeout()
+        || error.is_io()
+        || error.is_exhausted()
+        || error
+            .http_status_code()
+            .is_some_and(is_retryable_http_status)
+}
+
 /// Makes the `fetch()` function easier to test.
 ///
 /// In the tests we need to override the retry policies, that is easier to do if the policies are
@@ -509,18 +563,23 @@ struct AccessBoundaryClient<T> {
     url: String,
     retry_policy: Arc<dyn RetryPolicy>,
     backoff_policy: Arc<dyn BackoffPolicy>,
+    retry_throttler: SharedRetryThrottler,
+    attempt_timeout: Duration,
 }
 
 impl<T> AccessBoundaryClient<T> {
     fn new(credentials: Arc<T>, url: String) -> Self {
-        let retry_policy = Aip194Strict.with_time_limit(Duration::from_secs(60));
+        let retry_policy = AccessBoundaryRetryPolicy.with_time_limit(FETCH_TIMEOUT);
         let backoff_policy = ExponentialBackoff::default();
+        let retry_throttler = Arc::new(std::sync::Mutex::new(AdaptiveThrottler::default()));
 
         Self {
             credentials,
             url,
             retry_policy: Arc::new(retry_policy),
             backoff_policy: Arc::new(backoff_policy),
+            retry_throttler,
+            attempt_timeout: ATTEMPT_TIMEOUT,
         }
     }
 }
@@ -530,10 +589,14 @@ where
     T: dynamic::AccessTokenCredentialsProvider + Send + Sync + 'static,
 {
     async fn fetch(self) -> Result<Option<String>> {
-        let resp = self
-            .fetch_with_retry()
-            .await
-            .map_err(|e| crate::errors::from_gax_error(e, "failed to fetch access boundary"))?;
+        let body = self.fetch_with_retry().await.map_err(|e| {
+            let transient = is_transient_access_boundary_error(&e);
+            CredentialsError::new(transient, "failed to fetch access boundary", e)
+        })?;
+
+        let resp: AllowedLocationsResponse = serde_json::from_slice(&body).map_err(|e| {
+            CredentialsError::new(false, "failed to parse access boundary response", e)
+        })?;
 
         if !resp.encoded_locations.is_empty() {
             return Ok(Some(resp.encoded_locations));
@@ -542,46 +605,77 @@ where
         Ok(None)
     }
 
-    async fn fetch_with_retry(self) -> GaxResult<AllowedLocationsResponse> {
+    async fn fetch_with_retry(self) -> GaxResult<bytes::Bytes> {
         let client = Client::new();
         let sleep = async |d| tokio::time::sleep(d).await;
 
-        let retry_throttler: RetryThrottlerArg = AdaptiveThrottler::default().into();
         let creds = self.credentials;
         let url = self.url;
-        let inner = async move |d| {
-            let token = creds
-                .access_token()
-                .await
-                .map_err(GaxError::authentication)?;
+        let attempt_timeout = self.attempt_timeout;
+        let retry_policy = self.retry_policy;
+        let now = Instant::now();
+        let loop_deadline = retry_policy
+            .remaining_time(&RetryState::new(true).set_start(now.into_std()))
+            .map(|d| now + d);
 
-            let attempt = self::fetch_access_boundary_call(&client, &url, &token);
-            match d {
-                Some(timeout) => match tokio::time::timeout(timeout, attempt).await {
-                    Ok(r) => r,
-                    Err(e) => Err(GaxError::timeout(e)),
-                },
-                None => attempt.await,
-            }
+        let inner = move |d: Option<Duration>| {
+            let remaining = match (
+                loop_deadline.map(|dl| dl.saturating_duration_since(Instant::now())),
+                d,
+            ) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+            let time_limit = remaining.map_or(attempt_timeout, |r| r.min(attempt_timeout));
+            fetch_access_boundary_attempt(creds.clone(), client.clone(), url.clone(), time_limit)
         };
 
         retry_loop(
             inner,
             sleep,
             true, // fetch access boundary is idempotent
-            retry_throttler.into(),
-            self.retry_policy.clone(),
-            self.backoff_policy.clone(),
+            self.retry_throttler,
+            retry_policy,
+            self.backoff_policy,
         )
         .await
     }
 }
 
+fn fetch_access_boundary_attempt<T>(
+    creds: Arc<T>,
+    client: Client,
+    url: String,
+    time_limit: Duration,
+) -> Pin<Box<dyn Future<Output = GaxResult<bytes::Bytes>> + Send>>
+where
+    T: dynamic::AccessTokenCredentialsProvider + Send + Sync + 'static,
+{
+    Box::pin(async move {
+        if time_limit.is_zero() {
+            return Err(GaxError::timeout(
+                "access boundary lookup time limit exceeded",
+            ));
+        }
+        let attempt = async move {
+            let token = creds
+                .access_token()
+                .await
+                .map_err(GaxError::authentication)?;
+            fetch_access_boundary_call(client, url, token).await
+        };
+        match tokio::time::timeout(time_limit, attempt).await {
+            Ok(r) => r,
+            Err(e) => Err(GaxError::timeout(e)),
+        }
+    })
+}
+
 async fn fetch_access_boundary_call(
-    client: &Client,
-    url: &str,
-    token: &AccessToken,
-) -> GaxResult<AllowedLocationsResponse> {
+    client: Client,
+    url: String,
+    token: AccessToken,
+) -> GaxResult<bytes::Bytes> {
     let mut auth_header = HeaderValue::from_str(&format!("Bearer {}", token.token))
         .map_err(|e| GaxError::authentication(errors::non_retryable(e)))?;
     auth_header.set_sensitive(true);
@@ -591,19 +685,28 @@ async fn fetch_access_boundary_call(
         .header(AUTHORIZATION, auth_header)
         .send()
         .await
-        .map_err(GaxError::io)?;
+        .map_err(map_reqwest_error)?;
 
     let status = resp.status();
     if !status.is_success() {
         let err_headers = resp.headers().clone();
-        let err_payload = resp
-            .bytes()
-            .await
-            .map_err(|e| GaxError::transport(err_headers.clone(), e))?;
+        let err_payload = resp.bytes().await.unwrap_or_default();
         return Err(GaxError::http(status.as_u16(), err_headers, err_payload));
     }
 
-    resp.json().await.map_err(GaxError::io)
+    resp.bytes().await.map_err(map_reqwest_error)
+}
+
+fn map_reqwest_error(err: reqwest::Error) -> GaxError {
+    if err.is_builder() || err.is_redirect() {
+        GaxError::binding(err)
+    } else if err.is_timeout() {
+        GaxError::timeout(err)
+    } else if err.is_connect() {
+        GaxError::connect(err)
+    } else {
+        GaxError::io(err)
+    }
 }
 
 async fn refresh_task<T>(provider: T, tx_header: watch::Sender<(Option<BoundaryValue>, EntityTag)>)
@@ -686,19 +789,34 @@ pub(crate) fn external_account_lookup_url(
 pub(crate) mod tests {
     use super::*;
     use crate::credentials::tests::{
-        MockCredentials, get_access_boundary_from_headers, get_token_from_headers,
+        MockCredentials, get_access_boundary_from_headers, get_mock_retry_throttler,
+        get_token_from_headers,
     };
     use crate::credentials::{EntityTag, QUOTA_PROJECT_KEY};
     use crate::errors::CredentialsError;
+    use bytes::Bytes;
     use google_cloud_gax::exponential_backoff::ExponentialBackoffBuilder;
     use http::header::HeaderValue;
     use http::{Extensions, HeaderMap};
     use httptest::{Expectation, Server, cycle, matchers::*, responders::*};
     use serde_json::json;
     use serial_test::parallel;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use test_case::test_case;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
 
     type TestResult = anyhow::Result<()>;
+
+    fn mock_bearer_credentials() -> MockCredentials {
+        let mut mock = MockCredentials::new();
+        mock.expect_access_token().returning(|| {
+            Ok(AccessToken {
+                token: "test-token".to_string(),
+            })
+        });
+        mock
+    }
 
     // Used by tests in other modules.
     mockall::mock! {
@@ -986,8 +1104,9 @@ pub(crate) mod tests {
 
         let url = server.url("/allowedLocations").to_string();
         let mut client = AccessBoundaryClient::new(Arc::new(mock), url);
-        client.retry_policy = Arc::new(Aip194Strict.with_attempt_limit(3));
+        client.retry_policy = Arc::new(AccessBoundaryRetryPolicy.with_attempt_limit(3));
         client.backoff_policy = Arc::new(test_backoff_policy());
+        client.retry_throttler = Arc::new(std::sync::Mutex::new(get_mock_retry_throttler()));
 
         let result = client.fetch().await;
         let err = result.unwrap_err();
@@ -1417,10 +1536,12 @@ pub(crate) mod tests {
 
         server.expect(
             Expectation::matching(request::method_path("GET", "/allowedLocations"))
-                .times(3)
+                .times(5)
                 .respond_with(cycle![
                     invalid_res, // forces i/o error
+                    status_code(500).body("internal"),
                     status_code(503).body("try-again"),
+                    status_code(504).body("timeout"),
                     json_encoded(json!({
                         "encodedLocations": "0x123",
                         "locations": ["us-east1"]
@@ -1428,16 +1549,10 @@ pub(crate) mod tests {
                 ]),
         );
 
-        let mut mock = MockCredentials::new();
-        mock.expect_access_token().returning(|| {
-            Ok(AccessToken {
-                token: "test-token".to_string(),
-            })
-        });
-
         let url = server.url("/allowedLocations").to_string();
-        let mut client = AccessBoundaryClient::new(Arc::new(mock), url);
+        let mut client = AccessBoundaryClient::new(Arc::new(mock_bearer_credentials()), url);
         client.backoff_policy = Arc::new(test_backoff_policy());
+        client.retry_throttler = Arc::new(std::sync::Mutex::new(get_mock_retry_throttler()));
         let val = client.fetch().await?;
         assert_eq!(val.as_deref(), Some("0x123"));
 
@@ -1690,5 +1805,135 @@ pub(crate) mod tests {
             .with_maximum_delay(Duration::from_millis(1))
             .build()
             .expect("hard-coded policy succeeds")
+    }
+
+    #[test_case(GaxError::http(500, HeaderMap::new(), Bytes::new()), true; "http_500")]
+    #[test_case(GaxError::http(502, HeaderMap::new(), Bytes::new()), true; "http_502")]
+    #[test_case(GaxError::http(503, HeaderMap::new(), Bytes::new()), true; "http_503")]
+    #[test_case(GaxError::http(504, HeaderMap::new(), Bytes::new()), true; "http_504")]
+    #[test_case(GaxError::timeout("t"), true; "timeout")]
+    #[test_case(GaxError::io("io"), true; "io")]
+    #[test_case(GaxError::authentication(CredentialsError::from_msg(true, "t")), true; "transient_auth")]
+    #[test_case(GaxError::http(302, HeaderMap::new(), Bytes::new()), false; "http_302")]
+    #[test_case(GaxError::http(400, HeaderMap::new(), Bytes::new()), false; "http_400")]
+    #[test_case(GaxError::http(403, HeaderMap::new(), Bytes::new()), false; "http_403")]
+    #[test_case(GaxError::http(404, HeaderMap::new(), Bytes::new()), false; "http_404")]
+    #[test_case(GaxError::http(429, HeaderMap::new(), Bytes::new()), false; "http_429")]
+    #[test_case(GaxError::deser("bad"), false; "deser")]
+    #[test_case(GaxError::authentication(CredentialsError::from_msg(false, "p")), false; "permanent_auth")]
+    #[parallel]
+    fn access_boundary_retry_policy(err: GaxError, retryable: bool) {
+        let res = AccessBoundaryRetryPolicy.on_error(&RetryState::new(true), err);
+        assert_eq!(res.is_continue(), retryable, "{res:?}");
+    }
+
+    #[tokio::test]
+    #[parallel]
+    async fn fetch_does_not_retry_client_errors_or_malformed_json() {
+        let secret = "sensitive-malformed-body";
+        for (status, body) in [
+            (400, "bad request"),
+            (403, "forbidden"),
+            (404, "not found"),
+            (200, secret),
+        ] {
+            let server = Server::run();
+            server.expect(
+                Expectation::matching(request::method_path("GET", "/allowedLocations"))
+                    .times(1)
+                    .respond_with(status_code(status).body(body)),
+            );
+
+            let url = server.url("/allowedLocations").to_string();
+            let mut client = AccessBoundaryClient::new(Arc::new(mock_bearer_credentials()), url);
+            client.backoff_policy = Arc::new(test_backoff_policy());
+            client.retry_throttler = Arc::new(std::sync::Mutex::new(get_mock_retry_throttler()));
+
+            let err = client.fetch().await.unwrap_err();
+            assert!(!err.is_transient(), "status={status}: {err:?}");
+            if status == 200 {
+                assert!(!err.to_string().contains(secret), "{err}");
+                assert!(!format!("{err:?}").contains(secret), "{err:?}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    #[parallel]
+    async fn fetch_retries_on_truncated_body_disconnect() -> TestResult {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let server_task = tokio::spawn(async move {
+            for attempt in 0..2 {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 512];
+                let _ = stream.read(&mut buf).await;
+                if attempt == 0 {
+                    let _ = stream
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{\"encoded")
+                        .await;
+                    drop(stream);
+                } else {
+                    let body = r#"{"encodedLocations":"0xdef","locations":["us-east1"]}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                }
+            }
+        });
+
+        let url = format!("http://{addr}/allowedLocations");
+        let mut client = AccessBoundaryClient::new(Arc::new(mock_bearer_credentials()), url);
+        client.backoff_policy = Arc::new(test_backoff_policy());
+        client.retry_throttler = Arc::new(std::sync::Mutex::new(get_mock_retry_throttler()));
+
+        assert_eq!(client.fetch().await?.as_deref(), Some("0xdef"));
+        let _ = server_task.await;
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    #[parallel]
+    async fn fetch_bounds_slow_token_fetch_within_timeout() {
+        #[derive(Debug)]
+        struct SlowCreds(Arc<AtomicUsize>);
+        impl CredentialsProvider for SlowCreds {
+            async fn headers(&self, _: Extensions) -> Result<CacheableResource<HeaderMap>> {
+                unreachable!()
+            }
+            async fn try_universe_domain(&self) -> Result<Option<String>> {
+                Ok(None)
+            }
+        }
+        impl AccessTokenCredentialsProvider for SlowCreds {
+            async fn access_token(&self) -> Result<AccessToken> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                sleep(Duration::from_secs(300)).await;
+                unreachable!()
+            }
+        }
+
+        fn assert_send<F: Future + Send>(f: F) -> F {
+            f
+        }
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut client = AccessBoundaryClient::new(
+            Arc::new(SlowCreds(calls.clone())),
+            "http://127.0.0.1:1/allowedLocations".to_string(),
+        );
+        client.backoff_policy = Arc::new(test_backoff_policy());
+        client.retry_throttler = Arc::new(std::sync::Mutex::new(get_mock_retry_throttler()));
+
+        let start = Instant::now();
+        let err = assert_send(client.fetch()).await.unwrap_err();
+        assert!(err.is_transient(), "{err:?}");
+        assert_eq!(calls.load(Ordering::SeqCst), 6);
+        assert_eq!(start.elapsed(), FETCH_TIMEOUT);
     }
 }
