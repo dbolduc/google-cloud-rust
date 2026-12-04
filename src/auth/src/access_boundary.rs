@@ -34,13 +34,13 @@ use std::clone::Clone;
 use std::fmt::Debug;
 use std::sync::{Arc, OnceLock, Weak};
 use tokio::sync::{Mutex, watch};
-use tokio::time::{Duration, Instant, sleep};
+use tokio::time::{Duration, Instant, sleep, sleep_until};
 
 const NO_OP_ENCODED_LOCATIONS: &str = "0x0";
 
-// TTL: 6 hours
+// Hard TTL: 6 hours
 const DEFAULT_TTL: Duration = Duration::from_secs(6 * 60 * 60);
-// Refresh slack: an hour before the TTL expires
+// Proactive soft-refresh window: 1 hour before hard expiry (refresh at expireTime - 1h)
 const REFRESH_SLACK: Duration = Duration::from_secs(60 * 60);
 // Period to wait after an error: 15 minutes
 const COOLDOWN_INTERVAL: Duration = Duration::from_secs(15 * 60);
@@ -52,6 +52,7 @@ struct AccessBoundary {
     /// - `Some(...)`: We successfully talked to the IAM service or have a customer provided override.
     ///   These values come with a TTL so we know how long to keep them around.
     rx_header: watch::Receiver<(Option<BoundaryValue>, EntityTag)>,
+    expired_tag: EntityTag,
     refresh_task: Option<tokio::task::AbortHandle>,
 }
 
@@ -80,6 +81,16 @@ impl BoundaryValue {
             expires_at: Instant::now() + DEFAULT_TTL,
         }
     }
+
+    fn is_valid_at(&self, now: Instant) -> bool {
+        now < self.expires_at
+    }
+
+    fn soft_refresh_at(&self) -> Instant {
+        self.expires_at
+            .checked_sub(REFRESH_SLACK)
+            .unwrap_or(self.expires_at)
+    }
 }
 
 impl AccessBoundary {
@@ -101,6 +112,7 @@ impl AccessBoundary {
         let handle = tokio::spawn(refresh_task(provider, tx_header)).abort_handle();
         Self {
             rx_header,
+            expired_tag: EntityTag::new(),
             refresh_task: Some(handle),
         }
     }
@@ -109,6 +121,7 @@ impl AccessBoundary {
         let (_, rx_header) = watch::channel((None, EntityTag::new()));
         Self {
             rx_header,
+            expired_tag: EntityTag::new(),
             refresh_task: None,
         }
     }
@@ -124,12 +137,13 @@ impl AccessBoundary {
     }
 
     fn latest_header_value_and_entity_tag(&self) -> (Option<String>, EntityTag) {
+        let now = Instant::now();
         let (val, tag) = self.rx_header.borrow().clone();
-        let val = val
-            .filter(|b| b.expires_at >= Instant::now()) // fail open if expired
-            .and_then(|b| b.value)
-            .filter(|v| v != NO_OP_ENCODED_LOCATIONS);
-        (val, tag)
+        match val {
+            Some(b) if !b.is_valid_at(now) => (None, self.expired_tag.clone()), // fail open if expired
+            Some(b) => (b.value.filter(|v| v != NO_OP_ENCODED_LOCATIONS), tag),
+            None => (None, tag),
+        }
     }
 }
 
@@ -602,8 +616,10 @@ where
         }
         match provider.fetch_access_boundary().await {
             Ok(val) => {
-                let _ = tx_header.send((Some(BoundaryValue::new(val)), EntityTag::new()));
-                sleep(DEFAULT_TTL - REFRESH_SLACK).await
+                let boundary = BoundaryValue::new(val);
+                let next_refresh = boundary.soft_refresh_at();
+                let _ = tx_header.send((Some(boundary), EntityTag::new()));
+                sleep_until(next_refresh).await;
             }
             Err(_e) => {
                 sleep(COOLDOWN_INTERVAL).await;
@@ -1025,6 +1041,7 @@ pub(crate) mod tests {
         let (tx, rx_header) = watch::channel((None, EntityTag::new()));
         let access_boundary = AccessBoundary {
             rx_header,
+            expired_tag: EntityTag::new(),
             refresh_task: None,
         };
 
@@ -1100,6 +1117,7 @@ pub(crate) mod tests {
         let (tx, rx_header) = watch::channel((None, EntityTag::new()));
         let access_boundary = AccessBoundary {
             rx_header,
+            expired_tag: EntityTag::new(),
             refresh_task: None,
         };
 
@@ -1114,15 +1132,16 @@ pub(crate) mod tests {
         ));
 
         // value is valid
-        let val = access_boundary.header_value();
+        let (val, valid_tag) = access_boundary.latest_header_value_and_entity_tag();
         assert_eq!(val.as_deref(), Some("old-value"), "{val:?}");
 
-        // advance time plus some buffer to expire the value
-        tokio::time::advance(ttl + Duration::from_secs(1)).await;
+        // advance time to exact expiry -> hard TTL reached and etag changes
+        tokio::time::advance(ttl).await;
 
-        // value should return None if expired (non-blocking)
-        let val = access_boundary.header_value();
+        // value should return None if expired (non-blocking) with distinct expired etag
+        let (val, expired_tag) = access_boundary.latest_header_value_and_entity_tag();
         assert!(val.is_none(), "{val:?}");
+        assert_ne!(valid_tag, expired_tag);
 
         // update with new value
         let _ = tx.send((
@@ -1130,41 +1149,61 @@ pub(crate) mod tests {
             EntityTag::new(),
         ));
 
-        let val = access_boundary.header_value();
+        let (val, new_tag) = access_boundary.latest_header_value_and_entity_tag();
         assert_eq!(val.as_deref(), Some("new-value"), "{val:?}");
+        assert_ne!(expired_tag, new_tag);
     }
 
     #[tokio::test(start_paused = true)]
     #[parallel]
     async fn access_boundary_provider_refreshes() {
+        let mut seq = mockall::Sequence::new();
         let mut mock_provider = MockAccessBoundaryProvider::new();
 
         mock_provider
             .expect_fetch_access_boundary()
             .times(1)
+            .in_sequence(&mut seq)
             .returning(|| Ok(Some("old-value".to_string())));
-
         mock_provider
             .expect_fetch_access_boundary()
             .times(1)
+            .in_sequence(&mut seq)
             .returning(|| Ok(Some("new-value".to_string())));
+        // Subsequent soft refresh fails: cached value stays valid until exact 6h hard expiry.
+        mock_provider
+            .expect_fetch_access_boundary()
+            .times(1..)
+            .in_sequence(&mut seq)
+            .returning(|| Err(CredentialsError::from_msg(true, "iam unavailable")));
 
         let access_boundary = AccessBoundary::new_with_mock_provider(mock_provider);
-
-        // allow task to start and fail the first request
-        tokio::time::advance(Duration::from_secs(2)).await;
         tokio::task::yield_now().await;
+        assert_eq!(access_boundary.header_value().as_deref(), Some("old-value"));
 
-        // value is valid
-        let val = access_boundary.header_value();
-        assert_eq!(val.as_deref(), Some("old-value"), "{val:?}");
-
-        // advance time beyond the time to refresh
-        tokio::time::advance(DEFAULT_TTL).await;
+        // Just before expireTime - 1h (5h), no proactive soft refresh has run yet.
+        tokio::time::advance(DEFAULT_TTL - REFRESH_SLACK - Duration::from_secs(1)).await;
         tokio::task::yield_now().await;
+        assert_eq!(access_boundary.header_value().as_deref(), Some("old-value"));
 
-        let val = access_boundary.header_value();
-        assert_eq!(val.as_deref(), Some("new-value"), "{val:?}");
+        // At 5h, proactive soft refresh updates the cached value.
+        tokio::time::advance(Duration::from_secs(1)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(access_boundary.header_value().as_deref(), Some("new-value"));
+
+        // At next 5h soft refresh, lookup fails; still-valid cached header remains served until 6h.
+        tokio::time::advance(DEFAULT_TTL - REFRESH_SLACK).await;
+        tokio::task::yield_now().await;
+        assert_eq!(access_boundary.header_value().as_deref(), Some("new-value"));
+
+        tokio::time::advance(REFRESH_SLACK - Duration::from_secs(1)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(access_boundary.header_value().as_deref(), Some("new-value"));
+
+        // At exact 6h hard expiry, fails open with None.
+        tokio::time::advance(Duration::from_secs(1)).await;
+        tokio::task::yield_now().await;
+        assert!(access_boundary.header_value().is_none());
     }
 
     #[tokio::test(start_paused = true)]
@@ -1186,15 +1225,31 @@ pub(crate) mod tests {
             }
         });
 
+        let fail_refresh = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let fail_refresh_clone = fail_refresh.clone();
+        let mut seq = mockall::Sequence::new();
         let mut mock_boundary = MockAccessBoundaryProvider::new();
         mock_boundary
             .expect_fetch_access_boundary()
             .times(1)
+            .in_sequence(&mut seq)
             .returning(|| Ok(Some("0x123".to_string())));
         mock_boundary
             .expect_fetch_access_boundary()
             .times(1)
+            .in_sequence(&mut seq)
             .returning(|| Ok(Some("0x321".to_string())));
+        mock_boundary
+            .expect_fetch_access_boundary()
+            .times(1..)
+            .in_sequence(&mut seq)
+            .returning(move || {
+                if fail_refresh_clone.load(std::sync::atomic::Ordering::SeqCst) {
+                    Err(CredentialsError::from_msg(true, "iam unavailable"))
+                } else {
+                    Ok(Some("0x999".to_string()))
+                }
+            });
 
         let access_boundary = AccessBoundary::new_with_mock_provider(mock_boundary);
         let creds = CredentialsWithAccessBoundary {
@@ -1246,8 +1301,8 @@ pub(crate) mod tests {
             "{cached_headers:?}"
         );
 
-        // wait for boundary to refresh
-        tokio::time::advance(DEFAULT_TTL).await;
+        // wait for proactive soft refresh at 5h
+        tokio::time::advance(DEFAULT_TTL - REFRESH_SLACK).await;
         tokio::task::yield_now().await;
         creds.wait_for_boundary().await;
 
@@ -1294,6 +1349,56 @@ pub(crate) mod tests {
         assert_eq!(
             tag4, tag5,
             "Same token and boundary should result in same ETags"
+        );
+
+        // Soft refresh at 5h fails: still-valid cached header and ETag stay intact.
+        tokio::time::advance(DEFAULT_TTL - REFRESH_SLACK).await;
+        tokio::task::yield_now().await;
+        let mut ext = Extensions::new();
+        ext.insert(tag4.clone());
+        assert!(matches!(
+            creds.headers(ext).await?,
+            CacheableResource::NotModified
+        ));
+
+        // At 6h hard expiry: cached-etag and fresh callers both fail open with a new ETag.
+        tokio::time::advance(REFRESH_SLACK).await;
+        tokio::task::yield_now().await;
+        let mut ext = Extensions::new();
+        ext.insert(tag4.clone());
+        let expired = creds.headers(ext).await?;
+        let tag6 = match &expired {
+            CacheableResource::New { entity_tag, .. } => entity_tag.clone(),
+            _ => panic!("expected New on hard expiry: {expired:?}"),
+        };
+        assert_ne!(tag4, tag6);
+        assert!(get_access_boundary_from_headers(expired).is_none());
+
+        let fresh_expired = creds.headers(Extensions::new()).await?;
+        assert!(get_access_boundary_from_headers(fresh_expired).is_none());
+
+        let mut ext = Extensions::new();
+        ext.insert(tag6.clone());
+        assert!(matches!(
+            creds.headers(ext).await?,
+            CacheableResource::NotModified
+        ));
+
+        // Cooldown retry recovers and invalidates the expired ETag.
+        fail_refresh.store(false, std::sync::atomic::Ordering::SeqCst);
+        tokio::time::advance(Duration::from_secs(30 * 60)).await;
+        tokio::task::yield_now().await;
+        let mut ext = Extensions::new();
+        ext.insert(tag6.clone());
+        let recovered = creds.headers(ext).await?;
+        let tag7 = match &recovered {
+            CacheableResource::New { entity_tag, .. } => entity_tag.clone(),
+            _ => panic!("expected New after recovery: {recovered:?}"),
+        };
+        assert_ne!(tag6, tag7);
+        assert_eq!(
+            get_access_boundary_from_headers(recovered).as_deref(),
+            Some("0x999")
         );
 
         Ok(())
