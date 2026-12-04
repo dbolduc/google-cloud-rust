@@ -45,6 +45,9 @@ pub(crate) struct MDSTokenResponse {
     pub(crate) token_type: String,
 }
 
+const INVALID_METADATA_FLAVOR_MSG: &str =
+    "response missing or invalid Metadata-Flavor: Google header";
+
 impl Client {
     /// Creates a new client for the Metadata Service.
     pub(crate) fn new(endpoint_override: Option<String>) -> Self {
@@ -135,7 +138,7 @@ impl Client {
         let sleep = async |d| tokio::time::sleep(d).await;
 
         let error_message_str = error_message.to_string().clone();
-        retry_loop(
+        let response = retry_loop(
             async move |_| {
                 let req = request
                     .try_clone()
@@ -154,7 +157,16 @@ impl Client {
             self.retry_config.backoff_policy.into(),
         )
         .await
-        .map_err(|e| crate::errors::from_gax_error(e, error_message))
+        .map_err(|e| crate::errors::from_gax_error(e, error_message))?;
+
+        if !has_google_metadata_flavor(response.headers()) {
+            return Err(CredentialsError::from_msg(
+                false,
+                format!("{error_message}: {INVALID_METADATA_FLAVOR_MSG}"),
+            ));
+        }
+
+        Ok(response)
     }
 
     async fn check_response_status(
@@ -346,7 +358,14 @@ impl UniverseDomainRequest {
         let response = match self.client.send(request, error_message).await {
             Ok(response) => response,
             Err(e) if is_not_found(&e) => {
-                return Ok(crate::constants::DEFAULT_UNIVERSE_DOMAIN.to_string());
+                if has_google_metadata_flavor_error(&e) {
+                    return Ok(crate::constants::DEFAULT_UNIVERSE_DOMAIN.to_string());
+                }
+                return Err(CredentialsError::new(
+                    false,
+                    format!("{error_message}: {INVALID_METADATA_FLAVOR_MSG}"),
+                    e,
+                ));
             }
             Err(e) => return Err(e),
         };
@@ -368,12 +387,28 @@ impl UniverseDomainRequest {
     }
 }
 
-fn is_not_found(err: &CredentialsError) -> bool {
+fn has_google_metadata_flavor(headers: &http::HeaderMap) -> bool {
+    let mut values = headers.get_all(super::METADATA_FLAVOR).iter();
+    values
+        .next()
+        .is_some_and(|v| v == super::METADATA_FLAVOR_VALUE)
+        && values.all(|v| v == super::METADATA_FLAVOR_VALUE)
+}
+
+fn gax_error_source(err: &CredentialsError) -> Option<&GaxError> {
     use std::error::Error as _;
-    err.source()
-        .and_then(|s| s.downcast_ref::<GaxError>())
-        .and_then(|e| e.http_status_code())
+    err.source().and_then(|s| s.downcast_ref::<GaxError>())
+}
+
+fn is_not_found(err: &CredentialsError) -> bool {
+    gax_error_source(err).and_then(|e| e.http_status_code())
         == Some(reqwest::StatusCode::NOT_FOUND.as_u16())
+}
+
+fn has_google_metadata_flavor_error(err: &CredentialsError) -> bool {
+    gax_error_source(err)
+        .and_then(|e| e.http_headers())
+        .is_some_and(has_google_metadata_flavor)
 }
 
 #[cfg(test)]
@@ -384,6 +419,7 @@ mod tests {
     };
     use crate::mds::test_helpers::{mds_json, mds_status};
     use crate::mds::{MDS_DEFAULT_URI, MDS_UNIVERSE_DOMAIN_URI};
+    use google_cloud_gax::retry_policy::{Aip194Strict, RetryPolicyExt};
     use httptest::{Expectation, Server, matchers::*, responders::*};
     use scoped_env::ScopedEnv;
     use serial_test::{parallel, serial};
@@ -600,6 +636,12 @@ mod tests {
                 err.to_string().contains("failed to fetch universe domain"),
                 "status={status}, body={body:?}: {err:?}"
             );
+            if status == 200 {
+                assert!(
+                    err.to_string().contains("empty response"),
+                    "status={status}, body={body:?}: {err:?}"
+                );
+            }
             assert_eq!(
                 err.is_transient(),
                 expected_transient,
@@ -720,5 +762,93 @@ mod tests {
 
         let err = client.access_token(None).send().await.unwrap_err();
         assert!(err.to_string().contains("failed to fetch access token"));
+    }
+
+    #[tokio::test]
+    #[parallel]
+    async fn test_invalid_metadata_flavor_rejected() {
+        let cases: &[&[(&str, &str)]] = &[
+            &[],
+            &[("Metadata-Flavor", "NotGoogle")],
+            &[("Metadata-Flavor", "google")],
+            &[
+                ("Metadata-Flavor", "Google"),
+                ("Metadata-Flavor", "NotGoogle"),
+            ],
+        ];
+        for headers in cases {
+            let server = Server::run();
+            let client = Client::new(Some(format!("http://{}", server.addr())));
+            let mut responder = status_code(200).body("test@example.com");
+            for &(k, v) in *headers {
+                responder = responder.append_header(k, v);
+            }
+            server.expect(
+                Expectation::matching(request::path(format!("{MDS_DEFAULT_URI}/email")))
+                    .times(1)
+                    .respond_with(responder),
+            );
+
+            let err = client.email().send().await.unwrap_err();
+            assert!(!err.is_transient(), "headers={headers:?}: {err:?}");
+            assert!(
+                err.to_string().contains("Metadata-Flavor: Google"),
+                "headers={headers:?}: {err}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    #[parallel]
+    async fn test_universe_domain_404_requires_metadata_flavor() {
+        let cases: &[&[(&str, &str)]] = &[&[], &[("Metadata-Flavor", "NotGoogle")]];
+        for headers in cases {
+            let server = Server::run();
+            let client = Client::new(Some(format!("http://{}", server.addr())));
+            let mut responder = status_code(404).body("Not Found");
+            for &(k, v) in *headers {
+                responder = responder.append_header(k, v);
+            }
+            server.expect(
+                Expectation::matching(request::path(MDS_UNIVERSE_DOMAIN_URI))
+                    .times(1)
+                    .respond_with(responder),
+            );
+
+            let err = client
+                .universe_domain()
+                .with_retry_policy(Aip194Strict.with_attempt_limit(3).into())
+                .with_backoff_policy(get_mock_backoff_policy().into())
+                .with_retry_throttler(get_mock_retry_throttler().into())
+                .send()
+                .await
+                .unwrap_err();
+            assert!(!err.is_transient(), "headers={headers:?}: {err:?}");
+            assert!(
+                err.to_string().contains("Metadata-Flavor: Google"),
+                "headers={headers:?}: {err}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    #[parallel]
+    async fn test_metadata_flavor_duplicate_google_accepted() -> TestResult {
+        let server = Server::run();
+        let client = Client::new(Some(format!("http://{}", server.addr())));
+        server.expect(
+            Expectation::matching(request::path(format!("{MDS_DEFAULT_URI}/email")))
+                .times(1)
+                .respond_with(
+                    status_code(200)
+                        .append_header("metadata-flavor", "Google")
+                        .append_header("Metadata-Flavor", "Google")
+                        .body("test@example.com"),
+                ),
+        );
+
+        let email = client.email().send().await?;
+        assert_eq!(email, "test@example.com");
+        Ok(())
     }
 }

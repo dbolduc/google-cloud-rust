@@ -1364,13 +1364,24 @@ mod tests {
     #[tokio::test]
     #[parallel]
     async fn try_universe_domain_errors_are_not_cached() -> TestResult {
-        for (status, body) in [(503, "transient error"), (403, "forbidden"), (200, "")] {
+        for (status, with_flavor, body) in [
+            (503, true, "transient error"),
+            (403, true, "forbidden"),
+            (200, true, ""),
+            (404, false, "not found from non-mds"),
+            (200, false, "fake-universe.com"),
+        ] {
             let server = Server::run();
+            let first = if with_flavor {
+                mds_status(status).body(body)
+            } else {
+                status_code(status).body(body)
+            };
             server.expect(
                 Expectation::matching(all_of![request::path(MDS_UNIVERSE_DOMAIN_URI),])
                     .times(2)
                     .respond_with(cycle![
-                        mds_status(status).body(body),
+                        first,
                         mds_status(200).body("my-universe-domain.com"),
                     ]),
             );
