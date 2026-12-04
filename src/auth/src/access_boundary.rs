@@ -69,17 +69,22 @@ struct BoundaryValue {
     /// given credential has no access boundary. In that case, we save it as `None`
     /// (along with the TTL in `expires_at`) so we don't repeatedly
     /// fetch a non-existent boundary.
-    value: Option<String>,
+    value: Option<HeaderValue>,
     expires_at: Instant,
 }
 
 impl BoundaryValue {
-    fn new(value: Option<String>) -> Self {
+    fn new(value: Option<HeaderValue>) -> Self {
         Self {
             value,
             expires_at: Instant::now() + DEFAULT_TTL,
         }
     }
+}
+
+fn is_effective_boundary_value(value: &HeaderValue) -> bool {
+    let trimmed = value.as_bytes().trim_ascii();
+    !trimmed.is_empty() && trimmed != NO_OP_ENCODED_LOCATIONS.as_bytes()
 }
 
 impl AccessBoundary {
@@ -123,12 +128,12 @@ impl AccessBoundary {
         }
     }
 
-    fn latest_header_value_and_entity_tag(&self) -> (Option<String>, EntityTag) {
+    fn latest_header_value_and_entity_tag(&self) -> (Option<HeaderValue>, EntityTag) {
         let (val, tag) = self.rx_header.borrow().clone();
         let val = val
             .filter(|b| b.expires_at >= Instant::now()) // fail open if expired
             .and_then(|b| b.value)
-            .filter(|v| v != NO_OP_ENCODED_LOCATIONS);
+            .filter(is_effective_boundary_value);
         (val, tag)
     }
 }
@@ -162,7 +167,7 @@ struct EntityTagCache {
     /// The `EntityTag` representing the state of the access boundary provider.
     boundary_tag: Option<EntityTag>,
     /// The injected state (in this case the current access boundary) tied to this cache entry.
-    boundary_data: Option<Option<String>>,
+    boundary_data: Option<Option<HeaderValue>>,
 }
 
 impl EntityTagCache {
@@ -189,7 +194,7 @@ impl EntityTagCache {
     fn update_boundary(
         &mut self,
         tag: EntityTag,
-        data: Option<String>,
+        data: Option<HeaderValue>,
     ) -> Result<CacheableResource<HeaderMap>> {
         self.boundary_tag = Some(tag);
         self.boundary_data = Some(data);
@@ -201,7 +206,7 @@ impl EntityTagCache {
         creds_tag: EntityTag,
         creds_data: HeaderMap,
         boundary_tag: EntityTag,
-        boundary_data: Option<String>,
+        boundary_data: Option<HeaderValue>,
     ) -> Result<CacheableResource<HeaderMap>> {
         self.creds_tag = Some(creds_tag);
         self.creds_data = Some(creds_data);
@@ -211,24 +216,23 @@ impl EntityTagCache {
     }
 
     fn update_resource(&mut self) -> Result<CacheableResource<HeaderMap>> {
+        let data = self.combine()?;
         let new = EntityTag::new();
         self.tag = Some(new.clone());
         Ok(CacheableResource::New {
             entity_tag: new,
-            data: self.combine()?,
+            data,
         })
     }
 
     fn combine(&self) -> Result<HeaderMap> {
-        let mut headers = self
-            .creds_data
-            .clone()
-            .expect("credentials returned NotModified when no data was cached");
+        let mut headers = self.creds_data.clone().ok_or_else(|| {
+            errors::non_retryable_from_str(
+                "credentials returned NotModified when no data was cached",
+            )
+        })?;
         if let Some(Some(value)) = &self.boundary_data {
-            headers.insert(
-                TRUST_BOUNDARY_HEADER,
-                HeaderValue::from_str(value).map_err(errors::non_retryable)?,
-            );
+            headers.insert(TRUST_BOUNDARY_HEADER, value.clone());
         }
         Ok(headers)
     }
@@ -239,11 +243,14 @@ where
     T: dynamic::AccessTokenCredentialsProvider + 'static,
 {
     pub(crate) fn new(credentials: T, access_boundary_url: Option<String>) -> Self {
+        let Some(url) = access_boundary_url else {
+            return Self::new_no_op(credentials);
+        };
         let credentials = Arc::new(credentials);
 
         let provider = IAMAccessBoundaryProvider {
             credentials: Arc::downgrade(&credentials),
-            url: access_boundary_url,
+            url,
         };
         let access_boundary = Arc::new(AccessBoundary::new(provider));
         Self {
@@ -310,7 +317,10 @@ where
         self.credentials.headers(extensions).await
     }
 
-    fn query_boundary(&self, inner_tag: &Option<EntityTag>) -> CacheableResource<Option<String>> {
+    fn query_boundary(
+        &self,
+        inner_tag: &Option<EntityTag>,
+    ) -> CacheableResource<Option<HeaderValue>> {
         let (boundary_value, boundary_tag) =
             self.access_boundary.latest_header_value_and_entity_tag();
         match inner_tag {
@@ -349,10 +359,11 @@ where
             }
             (None | Some(_), CacheableResource::NotModified, CacheableResource::NotModified) => {
                 return Ok(CacheableResource::New {
-                    entity_tag: guard
-                        .tag
-                        .clone()
-                        .expect("both credentials and access boundary returned NotModified, we should have a entity tag"),
+                    entity_tag: guard.tag.clone().ok_or_else(|| {
+                        errors::non_retryable_from_str(
+                            "credentials returned NotModified when no data was cached",
+                        )
+                    })?,
                     data: guard.combine()?,
                 });
             }
@@ -396,7 +407,7 @@ where
 // which causes issues with tokio::time::advance and tokio::task::yield_now
 #[async_trait::async_trait]
 pub(crate) trait AccessBoundaryProvider: std::fmt::Debug + Send + Sync {
-    async fn fetch_access_boundary(&self) -> Result<Option<String>>;
+    async fn fetch_access_boundary(&self) -> Result<Option<HeaderValue>>;
 }
 
 // default implementation that uses IAM Access Boundaries API
@@ -406,7 +417,7 @@ where
     T: dynamic::AccessTokenCredentialsProvider + 'static,
 {
     credentials: Weak<T>,
-    url: Option<String>,
+    url: String,
 }
 
 #[async_trait::async_trait]
@@ -414,7 +425,7 @@ impl<T> AccessBoundaryProvider for IAMAccessBoundaryProvider<T>
 where
     T: dynamic::AccessTokenCredentialsProvider + 'static,
 {
-    async fn fetch_access_boundary(&self) -> Result<Option<String>> {
+    async fn fetch_access_boundary(&self) -> Result<Option<HeaderValue>> {
         let Some(credentials) = self.credentials.upgrade() else {
             return Err(errors::non_retryable_from_str("credentials dropped"));
         };
@@ -425,10 +436,7 @@ where
         {
             return Ok(None);
         }
-        let Some(url) = self.url.as_ref() else {
-            return Ok(None); // No URL means no access boundary
-        };
-        let client = AccessBoundaryClient::new(credentials, url.clone());
+        let client = AccessBoundaryClient::new(credentials, self.url.clone());
         client.fetch().await
     }
 }
@@ -450,7 +458,7 @@ impl<T> AccessBoundaryProvider for MDSAccessBoundaryProvider<T>
 where
     T: dynamic::AccessTokenCredentialsProvider + 'static,
 {
-    async fn fetch_access_boundary(&self) -> Result<Option<String>> {
+    async fn fetch_access_boundary(&self) -> Result<Option<HeaderValue>> {
         let Some(credentials) = self.credentials.upgrade() else {
             return Err(errors::non_retryable_from_str("credentials dropped"));
         };
@@ -462,16 +470,14 @@ where
             return Ok(None);
         }
 
-        if self.url.get().is_none() {
+        let url = if let Some(url) = self.url.get() {
+            url.clone()
+        } else {
             let email = self.mds_client.email().send().await?;
-
-            // Ignore error if we can't set the client email.
-            // Might be due to multiple tasks trying to set value
             let url = service_account_lookup_url(&email, self.iam_endpoint_override.as_deref());
-            let _ = self.url.set(url);
-        }
+            self.url.get_or_init(|| url).clone()
+        };
 
-        let url = self.url.get().unwrap().to_string();
         let client = AccessBoundaryClient::new(credentials, url);
         client.fetch().await
     }
@@ -515,17 +521,25 @@ impl<T> AccessBoundaryClient<T>
 where
     T: dynamic::AccessTokenCredentialsProvider + Send + Sync + 'static,
 {
-    async fn fetch(self) -> Result<Option<String>> {
+    async fn fetch(self) -> Result<Option<HeaderValue>> {
         let resp = self
             .fetch_with_retry()
             .await
             .map_err(|e| crate::errors::from_gax_error(e, "failed to fetch access boundary"))?;
 
-        if !resp.encoded_locations.is_empty() {
-            return Ok(Some(resp.encoded_locations));
+        if resp.encoded_locations.is_empty() {
+            return Ok(None);
         }
 
-        Ok(None)
+        if resp.encoded_locations.trim().is_empty() {
+            return Err(errors::non_retryable_from_str(
+                "invalid access boundary: encodedLocations contains only whitespace",
+            ));
+        }
+
+        let value =
+            HeaderValue::from_str(&resp.encoded_locations).map_err(errors::non_retryable)?;
+        Ok(Some(value))
     }
 
     async fn fetch_with_retry(self) -> GaxResult<AllowedLocationsResponse> {
@@ -691,7 +705,7 @@ pub(crate) mod tests {
 
         #[async_trait::async_trait]
         impl AccessBoundaryProvider for AccessBoundaryProvider {
-            async fn fetch_access_boundary(&self) -> Result<Option<String>>;
+            async fn fetch_access_boundary(&self) -> Result<Option<HeaderValue>>;
         }
     }
 
@@ -703,7 +717,7 @@ pub(crate) mod tests {
             Self::new_enabled(provider)
         }
 
-        fn header_value(&self) -> Option<String> {
+        fn header_value(&self) -> Option<HeaderValue> {
             let (val, _) = self.latest_header_value_and_entity_tag();
             val
         }
@@ -904,7 +918,7 @@ pub(crate) mod tests {
         let url = server.url("/allowedLocations").to_string();
         let client = AccessBoundaryClient::new(Arc::new(mock), url);
         let val = client.fetch().await?;
-        assert_eq!(val.as_deref(), Some("0x123"));
+        assert_eq!(val, Some(HeaderValue::from_static("0x123")));
 
         Ok(())
     }
@@ -994,6 +1008,37 @@ pub(crate) mod tests {
         assert!(!err.is_transient(), "{err:?}");
     }
 
+    #[test_case("bad\nvalue"; "control_char")]
+    #[test_case("   "; "spaces")]
+    #[test_case("\t"; "tab")]
+    #[tokio::test]
+    async fn test_fetch_access_boundary_invalid_header_value(encoded: &str) {
+        let server = Server::run();
+        server.expect(
+            Expectation::matching(request::method_path("GET", "/allowedLocations"))
+                .times(1)
+                .respond_with(json_encoded(json!({
+                    "encodedLocations": encoded,
+                    "locations": ["us-east1"]
+                }))),
+        );
+
+        let mut mock = MockCredentials::new();
+        mock.expect_access_token().return_once(|| {
+            Ok(AccessToken {
+                token: "test-token".to_string(),
+            })
+        });
+
+        let url = server.url("/allowedLocations").to_string();
+        let client = AccessBoundaryClient::new(Arc::new(mock), url);
+        let err = client
+            .fetch()
+            .await
+            .expect_err("invalid header value should be rejected during fetch");
+        assert!(!err.is_transient(), "{err:?}");
+    }
+
     #[tokio::test]
     #[parallel]
     async fn test_access_boundary_new_disabled() -> TestResult {
@@ -1029,19 +1074,22 @@ pub(crate) mod tests {
         };
 
         let _ = tx.send((
-            Some(BoundaryValue::new(Some("0x123".to_string()))),
+            Some(BoundaryValue::new(Some(HeaderValue::from_static("0x123")))),
             EntityTag::new(),
         ));
-        assert_eq!(access_boundary.header_value().as_deref(), Some("0x123"));
+        assert_eq!(
+            access_boundary.header_value(),
+            Some(HeaderValue::from_static("0x123"))
+        );
 
-        let _ = tx.send((
-            Some(BoundaryValue::new(Some(
-                NO_OP_ENCODED_LOCATIONS.to_string(),
-            ))),
-            EntityTag::new(),
-        ));
-        let val = access_boundary.header_value();
-        assert!(val.is_none(), "{val:?}");
+        for ignored in [NO_OP_ENCODED_LOCATIONS, "   ", "\t"] {
+            let _ = tx.send((
+                Some(BoundaryValue::new(Some(HeaderValue::from_static(ignored)))),
+                EntityTag::new(),
+            ));
+            let val = access_boundary.header_value();
+            assert!(val.is_none(), "{ignored:?}: {val:?}");
+        }
 
         let _ = tx.send((None, EntityTag::new()));
         let val = access_boundary.header_value();
@@ -1060,7 +1108,7 @@ pub(crate) mod tests {
         mock_provider
             .expect_fetch_access_boundary()
             .times(1)
-            .return_once(|| Ok(Some("0x123".to_string())));
+            .return_once(|| Ok(Some(HeaderValue::from_static("0x123"))));
 
         let (tx, rx) = watch::channel((None, EntityTag::new()));
 
@@ -1090,8 +1138,8 @@ pub(crate) mod tests {
         tokio::task::yield_now().await;
 
         let (val, _) = rx.borrow().clone();
-        let val = val.as_ref().and_then(|v| v.value.as_deref());
-        assert_eq!(val, Some("0x123"), "{val:?}");
+        let val = val.as_ref().and_then(|v| v.value.as_ref());
+        assert_eq!(val, Some(&HeaderValue::from_static("0x123")), "{val:?}");
     }
 
     #[tokio::test(start_paused = true)]
@@ -1107,7 +1155,7 @@ pub(crate) mod tests {
         let expires_at = Instant::now() + ttl;
         let _ = tx.send((
             Some(BoundaryValue {
-                value: Some("old-value".to_string()),
+                value: Some(HeaderValue::from_static("old-value")),
                 expires_at,
             }),
             EntityTag::new(),
@@ -1115,7 +1163,7 @@ pub(crate) mod tests {
 
         // value is valid
         let val = access_boundary.header_value();
-        assert_eq!(val.as_deref(), Some("old-value"), "{val:?}");
+        assert_eq!(val, Some(HeaderValue::from_static("old-value")), "{val:?}");
 
         // advance time plus some buffer to expire the value
         tokio::time::advance(ttl + Duration::from_secs(1)).await;
@@ -1126,12 +1174,14 @@ pub(crate) mod tests {
 
         // update with new value
         let _ = tx.send((
-            Some(BoundaryValue::new(Some("new-value".to_string()))),
+            Some(BoundaryValue::new(Some(HeaderValue::from_static(
+                "new-value",
+            )))),
             EntityTag::new(),
         ));
 
         let val = access_boundary.header_value();
-        assert_eq!(val.as_deref(), Some("new-value"), "{val:?}");
+        assert_eq!(val, Some(HeaderValue::from_static("new-value")), "{val:?}");
     }
 
     #[tokio::test(start_paused = true)]
@@ -1142,29 +1192,29 @@ pub(crate) mod tests {
         mock_provider
             .expect_fetch_access_boundary()
             .times(1)
-            .returning(|| Ok(Some("old-value".to_string())));
+            .returning(|| Ok(Some(HeaderValue::from_static("old-value"))));
 
         mock_provider
             .expect_fetch_access_boundary()
             .times(1)
-            .returning(|| Ok(Some("new-value".to_string())));
+            .returning(|| Ok(Some(HeaderValue::from_static("new-value"))));
 
         let access_boundary = AccessBoundary::new_with_mock_provider(mock_provider);
 
-        // allow task to start and fail the first request
+        // allow task to start and complete the first request
         tokio::time::advance(Duration::from_secs(2)).await;
         tokio::task::yield_now().await;
 
         // value is valid
         let val = access_boundary.header_value();
-        assert_eq!(val.as_deref(), Some("old-value"), "{val:?}");
+        assert_eq!(val, Some(HeaderValue::from_static("old-value")), "{val:?}");
 
         // advance time beyond the time to refresh
         tokio::time::advance(DEFAULT_TTL).await;
         tokio::task::yield_now().await;
 
         let val = access_boundary.header_value();
-        assert_eq!(val.as_deref(), Some("new-value"), "{val:?}");
+        assert_eq!(val, Some(HeaderValue::from_static("new-value")), "{val:?}");
     }
 
     #[tokio::test(start_paused = true)]
@@ -1190,11 +1240,11 @@ pub(crate) mod tests {
         mock_boundary
             .expect_fetch_access_boundary()
             .times(1)
-            .returning(|| Ok(Some("0x123".to_string())));
+            .returning(|| Ok(Some(HeaderValue::from_static("0x123"))));
         mock_boundary
             .expect_fetch_access_boundary()
             .times(1)
-            .returning(|| Ok(Some("0x321".to_string())));
+            .returning(|| Ok(Some(HeaderValue::from_static("0x321"))));
 
         let access_boundary = AccessBoundary::new_with_mock_provider(mock_boundary);
         let creds = CredentialsWithAccessBoundary {
@@ -1334,7 +1384,7 @@ pub(crate) mod tests {
         let mut client = AccessBoundaryClient::new(Arc::new(mock), url);
         client.backoff_policy = Arc::new(test_backoff_policy());
         let val = client.fetch().await?;
-        assert_eq!(val.as_deref(), Some("0x123"));
+        assert_eq!(val, Some(HeaderValue::from_static("0x123")));
 
         Ok(())
     }
@@ -1435,7 +1485,7 @@ pub(crate) mod tests {
 
         let iam_provider = IAMAccessBoundaryProvider {
             credentials: Arc::downgrade(&creds),
-            url: Some("http://127.0.0.1:1/allowedLocations".to_string()),
+            url: "http://127.0.0.1:1/allowedLocations".to_string(),
         };
         let err = iam_provider.fetch_access_boundary().await.unwrap_err();
         assert!(err.is_transient(), "{err:?}");
@@ -1462,13 +1512,16 @@ pub(crate) mod tests {
             .times(1)
             .returning(move || {
                 let _keep_alive = &sentinel;
-                Ok(Some("0x123".to_string()))
+                Ok(Some(HeaderValue::from_static("0x123")))
             });
 
         let access_boundary = AccessBoundary::new_with_mock_provider(mock_provider);
 
         tokio::task::yield_now().await;
-        assert_eq!(access_boundary.header_value().as_deref(), Some("0x123"));
+        assert_eq!(
+            access_boundary.header_value(),
+            Some(HeaderValue::from_static("0x123"))
+        );
         assert!(weak_sentinel.upgrade().is_some());
 
         drop(access_boundary);
@@ -1502,7 +1555,7 @@ pub(crate) mod tests {
         } else {
             let provider = IAMAccessBoundaryProvider {
                 credentials: weak_creds,
-                url: Some("http://localhost".to_string()),
+                url: "http://localhost".to_string(),
             };
             provider.fetch_access_boundary().await
         };
