@@ -22,7 +22,7 @@ pub(crate) async fn resolve(
     universe_domain_client_override: Option<&str>,
     cred: &Credentials,
 ) -> Result<String> {
-    let env_universe = std::env::var(UNIVERSE_DOMAIN_VAR).ok();
+    let env_universe = read_env_universe_domain()?;
     let cred_universe = cred.try_universe_domain().await.map_err(Error::cred)?;
     let client_universe = env_universe
         .as_deref()
@@ -39,6 +39,15 @@ pub(crate) async fn resolve(
     }
 
     Ok(client_universe.to_string())
+}
+
+fn read_env_universe_domain() -> Result<Option<String>> {
+    match std::env::var(UNIVERSE_DOMAIN_VAR) {
+        Ok(v) if v.is_empty() => Ok(None),
+        Ok(v) => Ok(Some(v)),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(e @ std::env::VarError::NotUnicode(_)) => Err(Error::transport(e)),
+    }
 }
 
 #[cfg(test)]
@@ -78,6 +87,9 @@ mod tests {
     #[test_case(Some("universe.com"), None, Some("universe.com"), "universe.com"; "env var only")]
     #[test_case(None, Some("universe.com"), Some("universe.com"), "universe.com"; "client override only")]
     #[test_case(Some("universe.com"), Some("universe.com"), Some("universe.com"), "universe.com"; "all")]
+    #[test_case(Some("env.com"), Some("client.com"), Some("env.com"), "env.com"; "env var overrides client override")]
+    #[test_case(Some(""), None, Some(DEFAULT_UNIVERSE_DOMAIN), DEFAULT_UNIVERSE_DOMAIN; "empty env var falls back to default")]
+    #[test_case(Some(""), Some("universe.com"), Some("universe.com"), "universe.com"; "empty env var falls back to client override")]
     #[serial]
     async fn universe_domain_resolve_success(
         env_domain: Option<&str>,
@@ -100,8 +112,9 @@ mod tests {
     #[tokio::test]
     #[test_case(None, None, Some("universe.com"); "credentials only")]
     #[test_case(None, Some("test.com"), Some("universe.com"); "client override mismatch")]
-    #[test_case( Some("test.com"), None, Some("universe.com"); "env var override mismatch")]
+    #[test_case(Some("test.com"), None, Some("universe.com"); "env var override mismatch")]
     #[test_case(None, Some("universe.com"), Some(DEFAULT_UNIVERSE_DOMAIN); "client override only mismatch")]
+    #[test_case(Some(""), None, Some("universe.com"); "empty env var defaults to GDU and mismatches custom cred")]
     #[serial]
     async fn universe_domain_resolve_failure(
         env_domain: Option<&str>,
@@ -116,6 +129,21 @@ mod tests {
 
         let err = resolve(client_override, &cred).await.unwrap_err();
         assert!(err.is_universe_domain_mismatch(), "{err:?}");
+
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial]
+    async fn universe_domain_resolve_non_utf8_env_fails_closed() -> TestResult {
+        use std::os::unix::ffi::OsStrExt;
+        let non_utf8 = std::ffi::OsStr::from_bytes(b"my-tpc.\xff.com");
+        let _env = ScopedEnv::set(std::ffi::OsStr::new(UNIVERSE_DOMAIN_VAR), non_utf8);
+        let cred = mock_credentials(None);
+
+        let err = resolve(None, &cred).await.unwrap_err();
+        assert!(err.is_transport(), "{err:?}");
 
         Ok(())
     }
@@ -159,6 +187,7 @@ mod tests {
 
     #[tokio::test]
     #[test_case(None, None, DEFAULT_UNIVERSE_DOMAIN; "default universe")]
+    #[test_case(Some(""), None, DEFAULT_UNIVERSE_DOMAIN; "empty env var defaults to GDU")]
     #[test_case(None, Some("universe.com"), "universe.com"; "custom client override")]
     #[test_case(Some("universe.com"), None, "universe.com"; "custom env var")]
     #[serial]
