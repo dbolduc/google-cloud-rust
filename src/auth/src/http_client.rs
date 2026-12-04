@@ -35,6 +35,12 @@ pub(crate) fn metadata_builder() -> ClientBuilder {
     builder().no_proxy()
 }
 
+/// Builds a [`Client`] for link-local metadata servers with redirects disabled
+/// and environment proxies bypassed.
+pub(crate) fn metadata_client() -> std::result::Result<Client, reqwest::Error> {
+    metadata_builder().build()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -65,9 +71,7 @@ mod tests {
 
         let clients = [
             builder().build().expect("client build should succeed"),
-            metadata_builder()
-                .build()
-                .expect("client build should succeed"),
+            metadata_client().expect("client build should succeed"),
         ];
         for http in clients {
             let resp = http
