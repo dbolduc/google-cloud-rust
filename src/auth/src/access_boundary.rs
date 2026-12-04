@@ -26,17 +26,20 @@ use google_cloud_gax::error::Error as GaxError;
 use google_cloud_gax::exponential_backoff::ExponentialBackoff;
 use google_cloud_gax::retry_loop_internal::retry_loop;
 use google_cloud_gax::retry_policy::{Aip194Strict, RetryPolicy, RetryPolicyExt};
-use google_cloud_gax::retry_throttler::{AdaptiveThrottler, RetryThrottlerArg};
+use google_cloud_gax::retry_throttler::{
+    AdaptiveThrottler, RetryThrottlerArg, SharedRetryThrottler,
+};
 use http::header::AUTHORIZATION;
 use http::{Extensions, HeaderMap, HeaderValue};
 use reqwest::Client;
 use std::clone::Clone;
 use std::fmt::Debug;
-use std::sync::{Arc, OnceLock, Weak};
-use tokio::sync::{Mutex, watch};
+use std::sync::{Arc, Weak};
+use tokio::sync::{Mutex, OnceCell, watch};
 use tokio::time::{Duration, Instant, sleep};
 
 const NO_OP_ENCODED_LOCATIONS: &str = "0x0";
+const DEFAULT_MDS_EMAIL_RETRY_ATTEMPTS: u32 = 5;
 
 // TTL: 6 hours
 const DEFAULT_TTL: Duration = Duration::from_secs(6 * 60 * 60);
@@ -259,12 +262,11 @@ where
         iam_endpoint_override: Option<String>,
     ) -> Self {
         let credentials = Arc::new(credentials);
-        let provider = MDSAccessBoundaryProvider {
-            credentials: Arc::downgrade(&credentials),
+        let provider = MDSAccessBoundaryProvider::new(
+            Arc::downgrade(&credentials),
             mds_client,
             iam_endpoint_override,
-            url: OnceLock::new(),
-        };
+        );
         let access_boundary = Arc::new(AccessBoundary::new(provider));
         Self {
             credentials,
@@ -442,7 +444,35 @@ where
     credentials: Weak<T>,
     mds_client: MDSClient,
     iam_endpoint_override: Option<String>,
-    url: OnceLock<String>,
+    url: OnceCell<String>,
+    retry_policy: Arc<dyn RetryPolicy>,
+    backoff_policy: Arc<dyn BackoffPolicy>,
+    retry_throttler: SharedRetryThrottler,
+}
+
+impl<T> MDSAccessBoundaryProvider<T>
+where
+    T: dynamic::AccessTokenCredentialsProvider + 'static,
+{
+    fn new(
+        credentials: Weak<T>,
+        mds_client: MDSClient,
+        iam_endpoint_override: Option<String>,
+    ) -> Self {
+        let retry_policy = Aip194Strict
+            .continue_on_too_many_requests()
+            .continue_on_client_timeout()
+            .with_attempt_limit(DEFAULT_MDS_EMAIL_RETRY_ATTEMPTS);
+        Self {
+            credentials,
+            mds_client,
+            iam_endpoint_override,
+            url: OnceCell::new(),
+            retry_policy: Arc::new(retry_policy),
+            backoff_policy: Arc::new(ExponentialBackoff::default()),
+            retry_throttler: Arc::new(std::sync::Mutex::new(AdaptiveThrottler::default())),
+        }
+    }
 }
 
 #[async_trait::async_trait]
@@ -462,17 +492,25 @@ where
             return Ok(None);
         }
 
-        if self.url.get().is_none() {
-            let email = self.mds_client.email().send().await?;
+        let url = self
+            .url
+            .get_or_try_init(|| async {
+                let email = self
+                    .mds_client
+                    .email()
+                    .with_retry_policy(self.retry_policy.clone().into())
+                    .with_backoff_policy(self.backoff_policy.clone().into())
+                    .with_retry_throttler(self.retry_throttler.clone().into())
+                    .send()
+                    .await?;
+                Ok(service_account_lookup_url(
+                    email.trim(),
+                    self.iam_endpoint_override.as_deref(),
+                ))
+            })
+            .await?;
 
-            // Ignore error if we can't set the client email.
-            // Might be due to multiple tasks trying to set value
-            let url = service_account_lookup_url(&email, self.iam_endpoint_override.as_deref());
-            let _ = self.url.set(url);
-        }
-
-        let url = self.url.get().unwrap().to_string();
-        let client = AccessBoundaryClient::new(credentials, url);
+        let client = AccessBoundaryClient::new(credentials, url.clone());
         client.fetch().await
     }
 }
@@ -819,7 +857,11 @@ pub(crate) mod tests {
         );
         server.expect(
             Expectation::matching(all_of![request::path(format!("{MDS_DEFAULT_URI}/email")),])
-                .respond_with(status_code(200).body("some-client-email")),
+                .respond_with(
+                    status_code(200)
+                        .insert_header("Metadata-Flavor", "Google")
+                        .body("  some-client-email\n"),
+                ),
         );
 
         let mut mock = MockCredentials::new();
@@ -1342,12 +1384,7 @@ pub(crate) mod tests {
 
         let mds_client = MDSClient::new(None);
 
-        let provider = MDSAccessBoundaryProvider {
-            credentials: Arc::downgrade(&mock),
-            mds_client,
-            iam_endpoint_override: None,
-            url: OnceLock::new(),
-        };
+        let provider = MDSAccessBoundaryProvider::new(Arc::downgrade(&mock), mds_client, None);
 
         let val = provider.fetch_access_boundary().await?;
         assert!(
@@ -1399,12 +1436,11 @@ pub(crate) mod tests {
         let err = iam_provider.fetch_access_boundary().await.unwrap_err();
         assert!(err.is_transient(), "{err:?}");
 
-        let mds_provider = MDSAccessBoundaryProvider {
-            credentials: Arc::downgrade(&creds),
-            mds_client: MDSClient::new(Some("http://127.0.0.1:1".to_string())),
-            iam_endpoint_override: None,
-            url: OnceLock::new(),
-        };
+        let mds_provider = MDSAccessBoundaryProvider::new(
+            Arc::downgrade(&creds),
+            MDSClient::new(Some("http://127.0.0.1:1".to_string())),
+            None,
+        );
         let err = mds_provider.fetch_access_boundary().await.unwrap_err();
         assert!(err.is_transient(), "{err:?}");
     }
@@ -1451,12 +1487,7 @@ pub(crate) mod tests {
         drop(creds);
 
         let result = if use_mds {
-            let provider = MDSAccessBoundaryProvider {
-                credentials: weak_creds,
-                mds_client: MDSClient::new(None),
-                iam_endpoint_override: None,
-                url: OnceLock::new(),
-            };
+            let provider = MDSAccessBoundaryProvider::new(weak_creds, MDSClient::new(None), None);
             provider.fetch_access_boundary().await
         } else {
             let provider = IAMAccessBoundaryProvider {
@@ -1484,7 +1515,11 @@ pub(crate) mod tests {
             server.expect(
                 Expectation::matching(request::path(format!("{MDS_DEFAULT_URI}/email")))
                     .times(1)
-                    .respond_with(status_code(200).body("some-client-email")),
+                    .respond_with(
+                        status_code(200)
+                            .insert_header("Metadata-Flavor", "Google")
+                            .body("some-client-email"),
+                    ),
             );
             "/v1/projects/-/serviceAccounts/some-client-email/allowedLocations"
         } else {
@@ -1534,6 +1569,74 @@ pub(crate) mod tests {
             "dropping CredentialsWithAccessBoundary should immediately release inner credentials"
         );
 
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[parallel]
+    async fn test_mds_provider_email_retry_trim_and_cache() -> TestResult {
+        use crate::mds::MDS_DEFAULT_URI;
+
+        let server = Server::run();
+        server.expect(
+            Expectation::matching(request::path(format!("{MDS_DEFAULT_URI}/email")))
+                .times(4)
+                .respond_with(cycle![
+                    status_code(404).body("not found"),
+                    status_code(503).body("unavailable"),
+                    status_code(429).body("rate limited"),
+                    status_code(200)
+                        .insert_header("Metadata-Flavor", "Google")
+                        .body("  some-client-email\n"),
+                ]),
+        );
+        server.expect(
+            Expectation::matching(request::method_path(
+                "GET",
+                "/v1/projects/-/serviceAccounts/some-client-email/allowedLocations",
+            ))
+            .times(2)
+            .respond_with(json_encoded(json!({
+                "encodedLocations": "0x123",
+                "locations": ["us-east1"]
+            }))),
+        );
+
+        let mut mock = MockCredentials::new();
+        mock.expect_universe_domain()
+            .returning(|| Some(crate::constants::DEFAULT_UNIVERSE_DOMAIN.to_string()));
+        mock.expect_access_token().returning(|| {
+            Ok(AccessToken {
+                token: "test-token".to_string(),
+            })
+        });
+        let mock = Arc::new(mock);
+
+        let endpoint = server.url("/").to_string();
+        let endpoint = endpoint.trim_end_matches('/').to_string();
+        let mut provider = MDSAccessBoundaryProvider::new(
+            Arc::downgrade(&mock),
+            MDSClient::new(Some(endpoint.clone())),
+            Some(endpoint),
+        );
+        provider.backoff_policy = Arc::new(test_backoff_policy());
+
+        // 404 is non-retryable and not cached; 503 + 429 retry, trim, and cache URL.
+        assert!(
+            !provider
+                .fetch_access_boundary()
+                .await
+                .unwrap_err()
+                .is_transient()
+        );
+        assert_eq!(
+            provider.fetch_access_boundary().await?.as_deref(),
+            Some("0x123")
+        );
+        assert_eq!(
+            provider.fetch_access_boundary().await?.as_deref(),
+            Some("0x123")
+        );
         Ok(())
     }
 

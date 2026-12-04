@@ -576,7 +576,11 @@ mod tests {
                 "/computeMetadata/v1/instance/service-accounts/default/email",
             ))
             .times(0..)
-            .respond_with(status_code(200).body("some-client-email")),
+            .respond_with(
+                status_code(200)
+                    .insert_header("Metadata-Flavor", "Google")
+                    .body("some-client-email"),
+            ),
         ); // The access boundary background task might query the MDS for its email.
         server.expect(
             Expectation::matching(request::path(

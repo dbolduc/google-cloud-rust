@@ -298,6 +298,24 @@ pub(crate) struct EmailRequest {
 }
 
 impl EmailRequest {
+    pub(crate) fn with_retry_policy(mut self, retry_policy: RetryPolicyArg) -> Self {
+        self.client.retry_config = self.client.retry_config.with_retry_policy(retry_policy);
+        self
+    }
+
+    pub(crate) fn with_backoff_policy(mut self, backoff_policy: BackoffPolicyArg) -> Self {
+        self.client.retry_config = self.client.retry_config.with_backoff_policy(backoff_policy);
+        self
+    }
+
+    pub(crate) fn with_retry_throttler(mut self, retry_throttler: RetryThrottlerArg) -> Self {
+        self.client.retry_config = self
+            .client
+            .retry_config
+            .with_retry_throttler(retry_throttler);
+        self
+    }
+
     pub(crate) async fn send(self) -> crate::Result<String> {
         let path = format!("{}/email", super::MDS_DEFAULT_URI);
         let request = self.client.get(&path);
@@ -310,7 +328,7 @@ impl EmailRequest {
             .await
             .map_err(|e| CredentialsError::from_source(!e.is_decode(), e))?;
 
-        Ok(email)
+        Ok(email.trim().to_string())
     }
 }
 
@@ -506,15 +524,30 @@ mod tests {
         let server = Server::run();
         let client = Client::new(Some(format!("http://{}", server.addr())));
 
+        let responses: Vec<Box<dyn Responder>> = vec![
+            Box::new(status_code(503)),
+            Box::new(
+                status_code(200)
+                    .insert_header("Metadata-Flavor", "Google")
+                    .body("  test@example.com\n"),
+            ),
+        ];
         server.expect(
             Expectation::matching(all_of![
                 request::method("GET"),
                 request::path(format!("{}/email", MDS_DEFAULT_URI)),
             ])
-            .respond_with(status_code(200).body("test@example.com")),
+            .times(2)
+            .respond_with(cycle(responses)),
         );
 
-        let email = client.email().send().await?;
+        let email = client
+            .email()
+            .with_retry_policy(get_mock_auth_retry_policy(2).into())
+            .with_backoff_policy(get_mock_backoff_policy().into())
+            .with_retry_throttler(get_mock_retry_throttler().into())
+            .send()
+            .await?;
         assert_eq!(email, "test@example.com");
 
         Ok(())

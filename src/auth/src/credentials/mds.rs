@@ -1577,7 +1577,11 @@ mod tests {
         );
         server.expect(
             Expectation::matching(all_of![request::path(format!("{MDS_DEFAULT_URI}/email")),])
-                .respond_with(status_code(200).body("test-client-email")),
+                .respond_with(
+                    status_code(200)
+                        .insert_header("Metadata-Flavor", "Google")
+                        .body("test-client-email\n"),
+                ),
         );
         server.expect(
             Expectation::matching(all_of![request::path(MDS_UNIVERSE_DOMAIN_URI),])
