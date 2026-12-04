@@ -97,7 +97,8 @@ impl JwkClient {
     }
 
     async fn fetch_certs(&self, jwks_url: String) -> Result<JwkSet> {
-        let client = reqwest::Client::new();
+        let client = crate::http_client::client()
+            .map_err(|e| crate::errors::from_http_error(e, "failed to fetch JWK set"))?;
         // TODO(#3592): add retries
         let response = client
             .get(jwks_url)

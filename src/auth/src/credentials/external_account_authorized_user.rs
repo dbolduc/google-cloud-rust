@@ -331,7 +331,8 @@ impl Builder {
         });
 
         let token_provider = ExternalAccountAuthorizedUserTokenProvider {
-            client: Client::new(),
+            client: crate::http_client::client()
+                .expect("statically configured HTTP client builder should not fail"),
             client_id: authorized_user.client_id,
             client_secret: authorized_user.client_secret,
             refresh_token: Mutex::new(authorized_user.refresh_token),

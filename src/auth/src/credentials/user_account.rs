@@ -107,7 +107,7 @@ use google_cloud_gax::retry_policy::RetryPolicyArg;
 use google_cloud_gax::retry_throttler::RetryThrottlerArg;
 use http::header::CONTENT_TYPE;
 use http::{Extensions, HeaderMap, HeaderValue};
-use reqwest::{Client, Method};
+use reqwest::Method;
 use serde_json::Value;
 use std::sync::Arc;
 use tokio::time::{Duration, Instant};
@@ -453,7 +453,7 @@ impl UserTokenProvider {
 #[async_trait::async_trait]
 impl TokenProvider for UserTokenProvider {
     async fn token(&self) -> Result<Token> {
-        let client = Client::new();
+        let client = crate::http_client::client().map_err(|e| errors::from_http_error(e, MSG))?;
 
         // Make the request
         let req = Oauth2RefreshRequest {

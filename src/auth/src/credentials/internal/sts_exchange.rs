@@ -104,7 +104,7 @@ impl STSHandler {
         headers: http::HeaderMap,
         params: HashMap<&str, String>,
     ) -> Result<TokenResponse> {
-        let mut client_builder = reqwest::Client::builder();
+        let mut client_builder = crate::http_client::builder();
 
         if let Some(path) = self.ca_cert_path {
             client_builder = add_root_cert(client_builder, path).await?;

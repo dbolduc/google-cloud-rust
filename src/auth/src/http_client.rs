@@ -26,6 +26,11 @@ pub(crate) fn builder() -> ClientBuilder {
     Client::builder().redirect(Policy::none())
 }
 
+/// Builds a [`Client`] with automatic HTTP redirect following disabled.
+pub(crate) fn client() -> std::result::Result<Client, reqwest::Error> {
+    builder().build()
+}
+
 /// Returns a [`ClientBuilder`] for link-local metadata servers (such as GCE MDS
 /// and AWS IMDS).
 ///
@@ -70,7 +75,7 @@ mod tests {
         );
 
         let clients = [
-            builder().build().expect("client build should succeed"),
+            client().expect("client build should succeed"),
             metadata_client().expect("client build should succeed"),
         ];
         for http in clients {

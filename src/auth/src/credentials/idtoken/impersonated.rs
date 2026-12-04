@@ -476,7 +476,7 @@ impl GenerateIdTokenClient {
     }
 
     async fn fetch(self) -> Result<Token> {
-        let client = Client::new();
+        let client = crate::http_client::client().map_err(|e| errors::from_http_error(e, MSG))?;
         let body = GenerateIdTokenRequest {
             audience: self.audience,
             delegates: self.delegates,

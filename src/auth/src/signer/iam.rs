@@ -63,7 +63,8 @@ impl IamSigner {
             client_email,
             inner,
             iam_endpoint_override,
-            client: Client::new(),
+            client: crate::http_client::client()
+                .expect("statically configured HTTP client builder should not fail"),
             retry_policy: Arc::new(retry_policy),
             backoff_policy: Arc::new(backoff_policy),
         }
