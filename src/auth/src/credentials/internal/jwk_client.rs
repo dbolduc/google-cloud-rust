@@ -14,7 +14,10 @@
 
 use crate::Result;
 use crate::errors::CredentialsError;
-use jsonwebtoken::{Algorithm, DecodingKey, jwk::JwkSet};
+use jsonwebtoken::{
+    Algorithm, AlgorithmFamily, DecodingKey,
+    jwk::{Jwk, JwkSet, KeyAlgorithm, PublicKeyUse},
+};
 use std::{
     collections::HashMap,
     sync::Arc,
@@ -27,8 +30,28 @@ const OAUTH2_JWK_URL: &str = "https://www.googleapis.com/oauth2/v3/certs";
 const CACHE_TTL: Duration = Duration::from_secs(3600);
 
 #[derive(Clone, Debug)]
-struct CacheEntry {
+struct CachedKey {
     key: DecodingKey,
+    alg: Option<KeyAlgorithm>,
+}
+
+impl CachedKey {
+    fn decoding_key(&self, alg: Algorithm) -> Result<DecodingKey> {
+        if let Some(key_alg) = self.alg
+            && key_alg != KeyAlgorithm::from(alg)
+        {
+            return Err(CredentialsError::from_msg(
+                false,
+                format!("JWK algorithm `{key_alg:?}` does not match token algorithm `{alg:?}`"),
+            ));
+        }
+        Ok(self.key.clone())
+    }
+}
+
+#[derive(Clone, Debug)]
+struct CacheEntry {
+    key: CachedKey,
     expires_at: Instant,
 }
 
@@ -52,27 +75,27 @@ impl JwkClient {
         alg: Algorithm,
         jwks_url: Option<String>,
     ) -> Result<DecodingKey> {
+        let jwks_url = self.resolve_jwks_url(alg, jwks_url)?;
         let key_id_str = key_id.as_str();
         // A read lock is shared, so concurrent lookups of cached keys don't wait for each other.
         if let Some(entry) = self.cache.read().await.get(key_id_str)
             && entry.expires_at > Instant::now()
         {
-            return Ok(entry.key.clone());
+            return entry.key.decoding_key(alg);
         }
 
         // Fetch without holding the lock, so a slow fetch doesn't block lookups of cached keys.
         // Concurrent misses for the same key may each fetch it, which is harmless.
-        let jwks_url = self.resolve_jwks_url(alg, jwks_url)?;
         let jwk_set: JwkSet = self.fetch_certs(jwks_url).await?;
         let jwk = jwk_set.find(key_id_str).ok_or_else(|| {
             CredentialsError::from_msg(false, "JWKS did not contain a matching `kid`")
         })?;
 
-        let key = DecodingKey::from_jwk(jwk)
-            .map_err(|e| CredentialsError::new(false, "failed to parse JWK", e))?;
+        let cached = parse_jwk(jwk)?;
+        let key = cached.decoding_key(alg)?;
 
         let entry = CacheEntry {
-            key: key.clone(),
+            key: cached,
             expires_at: Instant::now() + self.ttl,
         };
         self.cache.write().await.insert(key_id, entry);
@@ -117,6 +140,29 @@ impl JwkClient {
 
         Ok(jwk_set)
     }
+}
+
+fn parse_jwk(jwk: &Jwk) -> Result<CachedKey> {
+    if let Some(ref key_use) = jwk.common.public_key_use
+        && *key_use != PublicKeyUse::Signature
+    {
+        return Err(CredentialsError::from_msg(
+            false,
+            format!("unsupported JWK public key use: {key_use:?}"),
+        ));
+    }
+    let key = DecodingKey::from_jwk(jwk)
+        .map_err(|e| CredentialsError::new(false, "failed to parse JWK", e))?;
+    if !matches!(key.family(), AlgorithmFamily::Rsa | AlgorithmFamily::Ec) {
+        return Err(CredentialsError::from_msg(
+            false,
+            format!("unsupported JWK key family: {:?}", key.family()),
+        ));
+    }
+    Ok(CachedKey {
+        key,
+        alg: jwk.common.key_algorithm,
+    })
 }
 
 #[cfg(test)]
@@ -203,8 +249,22 @@ pub(crate) mod tests {
 
         // Second call, should use cache
         let _key = client
-            .get_or_load_cert(TEST_KEY_ID.to_string(), Algorithm::RS256, Some(jwks_url))
+            .get_or_load_cert(
+                TEST_KEY_ID.to_string(),
+                Algorithm::RS256,
+                Some(jwks_url.clone()),
+            )
             .await?;
+
+        // Cached RS256 JWK must reject a mismatched token algorithm.
+        let err = client
+            .get_or_load_cert(TEST_KEY_ID.to_string(), Algorithm::ES256, Some(jwks_url))
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("does not match token algorithm"),
+            "{err:?}"
+        );
 
         Ok(())
     }
@@ -331,6 +391,57 @@ pub(crate) mod tests {
         assert!(result.is_err(), "{result:?}");
         let result = client.resolve_jwks_url(Algorithm::HS256, Some(url));
         assert!(result.is_err(), "{result:?}");
+
+        Ok(())
+    }
+
+    #[test]
+    #[parallel]
+    fn test_parse_jwk_validation() -> TestResult {
+        let pub_cert = crate::credentials::tests::RSA_PRIVATE_KEY.to_public_key();
+        let e = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(pub_cert.e().to_bytes_be());
+        let n = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(pub_cert.n().to_bytes_be());
+
+        // Symmetric HMAC key rejected.
+        let sym: Jwk = serde_json::from_value(serde_json::json!({
+            "kid": "sym", "kty": "oct", "alg": "HS256",
+            "k": base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b"secret"),
+        }))?;
+        assert!(
+            parse_jwk(&sym)
+                .unwrap_err()
+                .to_string()
+                .contains("key family")
+        );
+
+        // Explicit non-signature `use` rejected.
+        let enc: Jwk = serde_json::from_value(serde_json::json!({
+            "kid": "enc", "kty": "RSA", "use": "enc", "alg": "RS256", "e": e, "n": n,
+        }))?;
+        assert!(
+            parse_jwk(&enc)
+                .unwrap_err()
+                .to_string()
+                .contains("public key use")
+        );
+
+        // Mismatched `alg` rejected on decoding_key().
+        let rs384: Jwk = serde_json::from_value(serde_json::json!({
+            "kid": "rs384", "kty": "RSA", "use": "sig", "alg": "RS384", "e": e, "n": n,
+        }))?;
+        let err = parse_jwk(&rs384)?
+            .decoding_key(Algorithm::RS256)
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("does not match token algorithm"),
+            "{err:?}"
+        );
+
+        // Omitted `use` accepted.
+        let no_use: Jwk = serde_json::from_value(serde_json::json!({
+            "kid": "ok", "kty": "RSA", "alg": "RS256", "e": e, "n": n,
+        }))?;
+        parse_jwk(&no_use)?.decoding_key(Algorithm::RS256)?;
 
         Ok(())
     }
