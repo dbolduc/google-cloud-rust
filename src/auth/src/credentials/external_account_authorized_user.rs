@@ -913,6 +913,7 @@ mod tests {
             .maybe_iam_endpoint_override(Some(iam_endpoint))
             .build_credentials()?;
 
+        let _ = creds.headers(Extensions::new()).await?;
         creds.wait_for_boundary().await;
 
         let headers = creds.headers(Extensions::new()).await?;
