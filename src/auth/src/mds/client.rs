@@ -52,9 +52,7 @@ impl Client {
         let endpoint = endpoint.trim_end_matches('/').to_string();
         // Reuse a single HTTP client configured to bypass environment proxies (so link-local
         // metadata traffic is never routed through HTTP_PROXY/ALL_PROXY) and disable redirects.
-        let http_client = ReqwestClient::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
+        let http_client = crate::http_client::metadata_builder()
             .build()
             .expect("statically configured MDS HTTP client builder should not fail");
 
