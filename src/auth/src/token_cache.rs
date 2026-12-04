@@ -16,6 +16,7 @@
 
 use crate::Result;
 use crate::credentials::{CacheableResource, EntityTag};
+use crate::errors;
 use crate::token::{CachedTokenProvider, Token, TokenProvider};
 use http::Extensions;
 use std::sync::{Arc, OnceLock};
@@ -134,10 +135,17 @@ impl CachedTokenProvider for TokenCache {
 async fn wait_for_next_token(
     mut rx_token: watch::Receiver<TokenState>,
 ) -> Result<(Token, EntityTag)> {
-    rx_token.changed().await.unwrap();
+    rx_token
+        .changed()
+        .await
+        .map_err(|_| errors::non_retryable_from_str("token refresh task exited unexpectedly"))?;
     let token_result = rx_token.borrow().clone();
 
-    token_result.expect("There should always be a token or error in the channel after changed()")
+    token_result.unwrap_or_else(|| {
+        Err(errors::non_retryable_from_str(
+            "token refresh channel updated without a token",
+        ))
+    })
 }
 
 fn current_expiration(tx_token: &watch::Sender<TokenState>) -> Option<Instant> {
@@ -237,10 +245,10 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::errors;
     use crate::token::tests::MockTokenProvider;
     use google_cloud_gax::error::CredentialsError;
     use std::ops::{Add, Sub};
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
     use tokio::time::{Duration, Instant};
 
@@ -1098,5 +1106,50 @@ mod tests {
             !debug_output.contains("super-secret-value"),
             "Debug output must not leak TokenProvider fields: {debug_output}"
         );
+    }
+
+    #[derive(Debug)]
+    struct PanickingTokenProvider {
+        calls: Arc<AtomicUsize>,
+        responses: Vec<Option<Result<Token>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl TokenProvider for PanickingTokenProvider {
+        async fn token(&self) -> Result<Token> {
+            let idx = self.calls.fetch_add(1, Ordering::SeqCst);
+            match self.responses.get(idx).and_then(|r| r.as_ref()) {
+                Some(res) => res.clone(),
+                None => panic!("simulated provider panic #{idx}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn panicking_provider_returns_error() -> TestResult {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let provider = PanickingTokenProvider {
+            calls: calls.clone(),
+            responses: vec![None],
+        };
+
+        let cache = TokenCache::new(provider);
+
+        // Concurrent callers waiting when the refresh task panics must receive
+        // an error rather than panicking, without triggering duplicate spawns.
+        let (r1, r2) = tokio::join!(
+            cache.token(Extensions::new()),
+            cache.token(Extensions::new()),
+        );
+        assert!(r1.is_err(), "{r1:?}");
+        assert!(r2.is_err(), "{r2:?}");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // Subsequent callers against the closed channel also receive an error
+        // instead of panicking.
+        let r3 = cache.token(Extensions::new()).await;
+        assert!(r3.is_err(), "{r3:?}");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        Ok(())
     }
 }
