@@ -80,6 +80,7 @@ use crate::errors::{self};
 use crate::headers_util::AuthHeadersBuilder;
 use crate::token::{CachedTokenProvider, Token, TokenProvider};
 use crate::token_cache::TokenCache;
+use crate::universe_domain::is_default_universe_domain;
 use crate::{BuildResult, Result};
 use async_trait::async_trait;
 use http::{Extensions, HeaderMap};
@@ -377,10 +378,15 @@ impl Builder {
         let client_email = token_provider.service_account_key.client_email.clone();
         let universe_domain =
             universe_domain_override.or(token_provider.service_account_key.universe_domain.clone());
-        let access_boundary_url = crate::access_boundary::service_account_lookup_url(
-            &client_email,
-            iam_endpoint.as_deref(),
-        );
+        let access_boundary_url = universe_domain
+            .as_deref()
+            .is_none_or(is_default_universe_domain)
+            .then(|| {
+                crate::access_boundary::service_account_lookup_url(
+                    &client_email,
+                    iam_endpoint.as_deref(),
+                )
+            });
         let creds = ServiceAccountCredentials {
             quota_project_id,
             token_provider: TokenCache::new(token_provider),
@@ -389,7 +395,7 @@ impl Builder {
 
         Ok(CredentialsWithAccessBoundary::new(
             creds,
-            Some(access_boundary_url),
+            access_boundary_url,
         ))
     }
 
@@ -911,9 +917,11 @@ mod tests {
             "project_id": "test-project-id",
         });
 
-        let credentials = Builder::new(json_value).build()?;
+        let credentials = Builder::new(json_value).build_credentials()?;
+        #[cfg(google_cloud_unstable_trust_boundaries)]
+        assert!(!credentials.is_no_op());
 
-        let universe_domain = credentials.universe_domain().await;
+        let universe_domain = Credentials::from(credentials).universe_domain().await;
         assert_eq!(
             universe_domain.as_deref(),
             Some(crate::constants::DEFAULT_UNIVERSE_DOMAIN)
@@ -928,16 +936,20 @@ mod tests {
             "universe_domain": "some-universe-domain.com"
         });
 
-        let credentials = Builder::new(json_value.clone()).build()?;
+        let credentials = Builder::new(json_value.clone()).build_credentials()?;
+        #[cfg(google_cloud_unstable_trust_boundaries)]
+        assert!(credentials.is_no_op());
 
-        let universe_domain = credentials.universe_domain().await;
+        let universe_domain = Credentials::from(credentials).universe_domain().await;
         assert_eq!(universe_domain.as_deref(), Some("some-universe-domain.com"));
 
         let credentials = Builder::new(json_value)
             .with_universe_domain("other-universe-domain.com")
-            .build()?;
+            .build_credentials()?;
+        #[cfg(google_cloud_unstable_trust_boundaries)]
+        assert!(credentials.is_no_op());
 
-        let universe_domain = credentials.universe_domain().await;
+        let universe_domain = Credentials::from(credentials).universe_domain().await;
         assert_eq!(
             universe_domain.as_deref(),
             Some("other-universe-domain.com")

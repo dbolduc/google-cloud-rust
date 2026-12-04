@@ -325,11 +325,14 @@ where
     T: dynamic::AccessTokenCredentialsProvider + 'static,
 {
     pub(crate) fn new(credentials: T, access_boundary_url: Option<String>) -> Self {
+        let Some(url) = access_boundary_url else {
+            return Self::new_no_op(credentials);
+        };
         let credentials = Arc::new(credentials);
 
         let provider = IAMAccessBoundaryProvider {
             credentials: Arc::downgrade(&credentials),
-            url: access_boundary_url,
+            url,
         };
         let access_boundary = Arc::new(AccessBoundary::new(provider));
         Self {
@@ -365,6 +368,11 @@ where
             access_boundary: Arc::new(AccessBoundary::new_no_op()),
             cache: Arc::new(Mutex::new(EntityTagCache::new())),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_no_op(&self) -> bool {
+        self.access_boundary.is_no_op()
     }
 
     #[cfg(all(test, google_cloud_unstable_trust_boundaries))]
@@ -515,7 +523,7 @@ where
     T: dynamic::AccessTokenCredentialsProvider + 'static,
 {
     credentials: Weak<T>,
-    url: Option<String>,
+    url: String,
 }
 
 #[async_trait::async_trait]
@@ -534,10 +542,7 @@ where
         {
             return Ok(AccessBoundaryFetch::Disabled);
         }
-        let Some(url) = self.url.as_ref() else {
-            return Ok(AccessBoundaryFetch::Disabled); // No URL means no access boundary
-        };
-        let client = AccessBoundaryClient::new(credentials, url.clone());
+        let client = AccessBoundaryClient::new(credentials, self.url.clone());
         client.fetch().await.map(AccessBoundaryFetch::Value)
     }
 }
@@ -1135,6 +1140,7 @@ pub(crate) mod tests {
             })
         });
         let creds = CredentialsWithAccessBoundary::new(mock, None);
+        assert!(creds.is_no_op());
 
         let cached_headers = creds.headers(Extensions::new()).await?;
         let token = get_token_from_headers(cached_headers.clone());
@@ -1563,7 +1569,7 @@ pub(crate) mod tests {
 
         let iam_provider = IAMAccessBoundaryProvider {
             credentials: Arc::downgrade(&creds),
-            url: Some("http://127.0.0.1:1/allowedLocations".to_string()),
+            url: "http://127.0.0.1:1/allowedLocations".to_string(),
         };
         let err = iam_provider.fetch_access_boundary().await.unwrap_err();
         assert!(err.is_transient(), "{err:?}");
@@ -1631,7 +1637,7 @@ pub(crate) mod tests {
         } else {
             let provider = IAMAccessBoundaryProvider {
                 credentials: weak_creds,
-                url: Some("http://localhost".to_string()),
+                url: "http://localhost".to_string(),
             };
             provider.fetch_access_boundary().await
         };

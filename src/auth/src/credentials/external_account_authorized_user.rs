@@ -69,6 +69,7 @@ use crate::headers_util::AuthHeadersBuilder;
 use crate::retry::Builder as RetryTokenProviderBuilder;
 use crate::token::{CachedTokenProvider, Token, TokenProvider};
 use crate::token_cache::TokenCache;
+use crate::universe_domain::is_default_universe_domain;
 use crate::{BuildResult, Result};
 use google_cloud_gax::backoff_policy::BackoffPolicyArg;
 use google_cloud_gax::retry_policy::RetryPolicyArg;
@@ -326,9 +327,15 @@ impl Builder {
             });
         let quota_project_id = self.quota_project_id.or(authorized_user.quota_project_id);
 
-        let access_boundary_url = authorized_user.audience.as_deref().and_then(|audience| {
-            external_account_lookup_url(audience, self.iam_endpoint_override.as_deref())
-        });
+        let access_boundary_url = universe_domain
+            .as_deref()
+            .is_none_or(is_default_universe_domain)
+            .then(|| {
+                authorized_user.audience.as_deref().and_then(|audience| {
+                    external_account_lookup_url(audience, self.iam_endpoint_override.as_deref())
+                })
+            })
+            .flatten();
 
         let token_provider = ExternalAccountAuthorizedUserTokenProvider {
             client: Client::new(),
@@ -621,25 +628,31 @@ mod tests {
     #[allow(deprecated)]
     async fn universe_domain() -> TestResult {
         let json = authorized_user_json("test-token-url".to_string());
-        let creds = Builder::new(json.clone()).build()?;
+        let creds = Builder::new(json.clone()).build_credentials()?;
+        #[cfg(google_cloud_unstable_trust_boundaries)]
+        assert!(!creds.is_no_op());
         assert_eq!(
-            creds.universe_domain().await.as_deref(),
+            Credentials::from(creds).universe_domain().await.as_deref(),
             Some(crate::constants::DEFAULT_UNIVERSE_DOMAIN)
         );
 
         let mut json = json;
         json["universe_domain"] = "my-universe.com".into();
-        let creds = Builder::new(json.clone()).build()?;
+        let creds = Builder::new(json.clone()).build_credentials()?;
+        #[cfg(google_cloud_unstable_trust_boundaries)]
+        assert!(creds.is_no_op());
         assert_eq!(
-            creds.universe_domain().await.as_deref(),
+            Credentials::from(creds).universe_domain().await.as_deref(),
             Some("my-universe.com")
         );
 
         let creds = Builder::new(json)
             .with_universe_domain("my-override.com")
-            .build()?;
+            .build_credentials()?;
+        #[cfg(google_cloud_unstable_trust_boundaries)]
+        assert!(creds.is_no_op());
         assert_eq!(
-            creds.universe_domain().await.as_deref(),
+            Credentials::from(creds).universe_domain().await.as_deref(),
             Some("my-override.com")
         );
         Ok(())

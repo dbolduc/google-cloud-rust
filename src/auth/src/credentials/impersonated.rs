@@ -104,6 +104,7 @@ use crate::headers_util::{
 use crate::retry::{Builder as RetryTokenProviderBuilder, TokenProviderWithRetry};
 use crate::token::{CachedTokenProvider, Token, TokenProvider};
 use crate::token_cache::TokenCache;
+use crate::universe_domain::is_default_universe_domain;
 use crate::{BuildResult, Result};
 use async_trait::async_trait;
 use google_cloud_gax::Result as GaxResult;
@@ -610,12 +611,26 @@ impl Builder {
         let impersonation_url = self.resolve_impersonation_url()?;
         let client_email = impersonation_url.client_email()?;
         let iam_endpoint_override = self.iam_endpoint_override.clone();
+        let source_json_universe_domain = match &self.source {
+            BuilderSource::FromJson(json) => json
+                .get("source_credentials")
+                .and_then(|s| s.get("universe_domain"))
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            BuilderSource::FromCredentials(_) => None,
+        };
         let (token_provider, quota_project_id, source_credentials) = self.build_components()?;
         let universe_domain_override = token_provider.inner.universe_domain.clone();
-        let access_boundary_url = crate::access_boundary::service_account_lookup_url(
-            &client_email,
-            iam_endpoint_override.as_deref(),
-        );
+        let is_default_universe = universe_domain_override
+            .as_deref()
+            .or(source_json_universe_domain.as_deref())
+            .is_none_or(is_default_universe_domain);
+        let access_boundary_url = (is_access_boundary_enabled && is_default_universe).then(|| {
+            crate::access_boundary::service_account_lookup_url(
+                &client_email,
+                iam_endpoint_override.as_deref(),
+            )
+        });
         let creds = ImpersonatedServiceAccount {
             token_provider: TokenCache::new(token_provider),
             quota_project_id,
@@ -623,13 +638,9 @@ impl Builder {
             source_credentials,
         };
 
-        if !is_access_boundary_enabled {
-            return Ok(CredentialsWithAccessBoundary::new_no_op(creds));
-        }
-
         Ok(CredentialsWithAccessBoundary::new(
             creds,
-            Some(access_boundary_url),
+            access_boundary_url,
         ))
     }
 
@@ -2259,8 +2270,16 @@ mod tests {
         if let Some(ud) = builder_ud {
             builder = builder.with_universe_domain(ud);
         }
-        let creds = builder.build()?;
-        assert_eq!(creds.universe_domain().await.as_deref(), expected);
+        let creds = builder.build_credentials()?;
+        #[cfg(google_cloud_unstable_trust_boundaries)]
+        assert_eq!(
+            creds.is_no_op(),
+            !expected.is_none_or(is_default_universe_domain)
+        );
+        assert_eq!(
+            Credentials::from(creds).universe_domain().await.as_deref(),
+            expected
+        );
         Ok(())
     }
 
