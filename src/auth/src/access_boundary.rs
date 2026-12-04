@@ -36,8 +36,6 @@ use std::sync::{Arc, OnceLock, Weak};
 use tokio::sync::{Mutex, watch};
 use tokio::time::{Duration, Instant, sleep};
 
-const NO_OP_ENCODED_LOCATIONS: &str = "0x0";
-
 // TTL: 6 hours
 const DEFAULT_TTL: Duration = Duration::from_secs(6 * 60 * 60);
 // Refresh slack: an hour before the TTL expires
@@ -128,7 +126,7 @@ impl AccessBoundary {
         let val = val
             .filter(|b| b.expires_at >= Instant::now()) // fail open if expired
             .and_then(|b| b.value)
-            .filter(|v| v != NO_OP_ENCODED_LOCATIONS);
+            .filter(|v| !v.is_empty());
         (val, tag)
     }
 }
@@ -747,19 +745,17 @@ pub(crate) mod tests {
         assert_eq!(actual.as_deref(), expected);
     }
 
+    #[test_case(r#"{"encodedLocations": "0x123", "locations": ["us-east1"]}"#, "0x123"; "with locations")]
+    #[test_case(r#"{"encodedLocations": "0x0"}"#, "0x0"; "0x0 omits locations")]
     #[tokio::test]
-    #[parallel]
     #[cfg(google_cloud_unstable_trust_boundaries)]
-    async fn test_fetch_access_boundary_success() -> TestResult {
+    async fn test_fetch_access_boundary_success(body: &str, expected: &str) -> TestResult {
         let server = Server::run();
         server.expect(
             Expectation::matching(request::method_path("GET", "/allowedLocations")).respond_with(
-                json_encoded(json!(
-                    {
-                        "encodedLocations": "0x123",
-                        "locations": ["us-east1"]
-                    }
-                )),
+                status_code(200)
+                    .append_header("content-type", "application/json")
+                    .body(body.to_string()),
             ),
         );
 
@@ -789,7 +785,7 @@ pub(crate) mod tests {
         let access_boundary = get_access_boundary_from_headers(cached_headers);
         assert_eq!(
             access_boundary.as_deref(),
-            Some("0x123"),
+            Some(expected),
             "{access_boundary:?}"
         );
 
@@ -1008,7 +1004,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     #[parallel]
-    async fn test_access_boundary_header_value_no_op() {
+    async fn test_access_boundary_header_value() {
         let (tx, rx_header) = watch::channel((None, EntityTag::new()));
         let access_boundary = AccessBoundary {
             rx_header,
@@ -1022,11 +1018,19 @@ pub(crate) mod tests {
         assert_eq!(access_boundary.header_value().as_deref(), Some("0x123"));
 
         let _ = tx.send((
-            Some(BoundaryValue::new(Some(
-                NO_OP_ENCODED_LOCATIONS.to_string(),
-            ))),
+            Some(BoundaryValue::new(Some("0x0".to_string()))),
             EntityTag::new(),
         ));
+        assert_eq!(access_boundary.header_value().as_deref(), Some("0x0"));
+
+        let _ = tx.send((
+            Some(BoundaryValue::new(Some(String::new()))),
+            EntityTag::new(),
+        ));
+        let val = access_boundary.header_value();
+        assert!(val.is_none(), "{val:?}");
+
+        let _ = tx.send((Some(BoundaryValue::new(None)), EntityTag::new()));
         let val = access_boundary.header_value();
         assert!(val.is_none(), "{val:?}");
 
