@@ -1580,7 +1580,7 @@ mod tests {
                 .respond_with(
                     status_code(200)
                         .insert_header("Metadata-Flavor", "Google")
-                        .body("test-client-email\n"),
+                        .body("test-sa@my-project.iam.gserviceaccount.com\n"),
                 ),
         );
         server.expect(
@@ -1591,7 +1591,7 @@ mod tests {
             Expectation::matching(all_of![
                 request::method_path(
                     "GET",
-                    "/v1/projects/-/serviceAccounts/test-client-email/allowedLocations"
+                    "/v1/projects/-/serviceAccounts/test-sa@my-project.iam.gserviceaccount.com/allowedLocations"
                 ),
                 request::headers(contains(("authorization", "Bearer test-access-token"))),
                 request::headers(not(contains((QUOTA_PROJECT_KEY, any())))),
