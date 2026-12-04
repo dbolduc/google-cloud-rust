@@ -113,7 +113,9 @@ use super::external_account_sources::url_sourced::UrlSourcedCredentials;
 use super::impersonated;
 use super::internal::sts_exchange::{ClientAuthentication, ExchangeTokenRequest, STSHandler};
 use super::{CacheableResource, Credentials};
-use crate::access_boundary::{CredentialsWithAccessBoundary, external_account_lookup_url};
+use crate::access_boundary::{
+    CredentialsWithAccessBoundary, external_account_lookup_url, service_account_lookup_url,
+};
 use crate::build_errors::Error as BuilderError;
 use crate::constants::{DEFAULT_SCOPE, DEFAULT_UNIVERSE_DOMAIN, STS_TOKEN_URL};
 use crate::credentials::dynamic::AccessTokenCredentialsProvider;
@@ -393,6 +395,15 @@ enum CredentialSource {
 }
 
 impl ExternalAccountConfig {
+    fn access_boundary_url(&self, iam_endpoint_override: Option<&str>) -> Option<String> {
+        match self.service_account_impersonation_url.as_deref() {
+            Some(url) => impersonated::extract_client_email(url)
+                .ok()
+                .map(|email| service_account_lookup_url(&email, iam_endpoint_override)),
+            None => external_account_lookup_url(&self.audience, iam_endpoint_override),
+        }
+    }
+
     fn make_credentials(
         self,
         quota_project_id: Option<String>,
@@ -792,8 +803,7 @@ impl Builder {
 
         let config: ExternalAccountConfig = file.into();
 
-        let access_boundary_url =
-            external_account_lookup_url(&config.audience, self.iam_endpoint_override.as_deref());
+        let access_boundary_url = config.access_boundary_url(self.iam_endpoint_override.as_deref());
 
         let creds = config.make_credentials(self.quota_project_id, self.retry_builder);
 
@@ -2505,17 +2515,29 @@ mod tests {
 
     #[test_case(
         "//iam.googleapis.com/projects/12345/locations/global/workloadIdentityPools/my-pool/providers/my-provider",
+        None,
         "/v1/projects/12345/locations/global/workloadIdentityPools/my-pool/allowedLocations";
         "workload_identity_pool"
     )]
     #[test_case(
         "//iam.googleapis.com/locations/global/workforcePools/my-pool/providers/my-provider",
+        None,
         "/v1/locations/global/workforcePools/my-pool/allowedLocations";
         "workforce_pool"
     )]
+    #[test_case(
+        "//iam.googleapis.com/projects/12345/locations/global/workloadIdentityPools/my-pool/providers/my-provider",
+        Some("/v1/projects/-/serviceAccounts/target@test.iam.gserviceaccount.com:generateAccessToken"),
+        "/v1/projects/-/serviceAccounts/target@test.iam.gserviceaccount.com/allowedLocations";
+        "workload_identity_pool_with_impersonation"
+    )]
     #[tokio::test]
     #[cfg(google_cloud_unstable_trust_boundaries)]
-    async fn e2e_access_boundary(audience: &str, iam_path: &str) -> anyhow::Result<()> {
+    async fn e2e_access_boundary(
+        audience: &str,
+        impersonation_path: Option<&str>,
+        iam_path: &str,
+    ) -> anyhow::Result<()> {
         use crate::credentials::tests::get_access_boundary_from_headers;
 
         let audience = audience.to_string();
@@ -2545,15 +2567,39 @@ mod tests {
             }))),
         );
 
-        server.expect(
-            Expectation::matching(all_of![request::method_path("GET", iam_path.clone()),])
+        let expected_token = if let Some(path) = impersonation_path {
+            let expire_time = (OffsetDateTime::now_utc() + time::Duration::hours(1))
+                .format(&time::format_description::well_known::Rfc3339)?;
+            server.expect(
+                Expectation::matching(all_of![
+                    request::method_path("POST", path.to_string()),
+                    request::headers(contains(("authorization", "Bearer sts-only-token"))),
+                ])
                 .respond_with(json_encoded(json!({
-                    "locations": ["us-central1"],
-                    "encodedLocations": "0x1234"
+                    "accessToken": "impersonated-sa-token",
+                    "expireTime": expire_time,
                 }))),
+            );
+            "impersonated-sa-token"
+        } else {
+            "sts-only-token"
+        };
+
+        server.expect(
+            Expectation::matching(all_of![
+                request::method_path("GET", iam_path.clone()),
+                request::headers(contains((
+                    "authorization",
+                    format!("Bearer {expected_token}")
+                ))),
+            ])
+            .respond_with(json_encoded(json!({
+                "locations": ["us-central1"],
+                "encodedLocations": "0x1234"
+            }))),
         );
 
-        let contents = json!({
+        let mut contents = json!({
             "type": "external_account",
             "audience": audience.to_string(),
             "subject_token_type": "urn:ietf:params:oauth:token-type:jwt",
@@ -2566,6 +2612,9 @@ mod tests {
                 }
             }
         });
+        if let Some(path) = impersonation_path {
+            contents["service_account_impersonation_url"] = server.url(path).to_string().into();
+        }
 
         let iam_endpoint = server
             .url("/")
@@ -2584,7 +2633,7 @@ mod tests {
         let token = get_token_from_headers(headers.clone());
         let access_boundary = get_access_boundary_from_headers(headers);
 
-        assert!(token.is_some(), "should have some token");
+        assert_eq!(token.as_deref(), Some(expected_token));
         assert_eq!(access_boundary.as_deref(), Some("0x1234"));
 
         Ok(())
@@ -2607,7 +2656,7 @@ mod tests {
         let config: ExternalAccountConfig = file.into();
 
         match config.credential_source {
-            CredentialSource::File(source) => {
+            CredentialSource::File(ref source) => {
                 assert_eq!(source.file, "/var/run/service-account/token");
                 assert_eq!(source.format, "text"); // Default format
                 assert_eq!(source.subject_token_field_name, ""); // Default empty
@@ -2616,6 +2665,12 @@ mod tests {
                 unreachable!("expected File sourced credential")
             }
         }
+        assert_eq!(
+            config.access_boundary_url(None).as_deref(),
+            Some(
+                "https://iamcredentials.googleapis.com/v1/projects/123456789/locations/global/workloadIdentityPools/pool-name/allowedLocations"
+            )
+        );
     }
 
     #[tokio::test]
@@ -2637,10 +2692,10 @@ mod tests {
 
         let file: ExternalAccountFile = serde_json::from_value(contents)
             .expect("failed to parse kubernetes WIF impersonation config");
-        let config: ExternalAccountConfig = file.into();
+        let mut config: ExternalAccountConfig = file.into();
 
         match config.credential_source {
-            CredentialSource::File(source) => {
+            CredentialSource::File(ref source) => {
                 assert_eq!(source.file, "/var/run/service-account/token");
                 assert_eq!(source.format, "text");
                 assert_eq!(source.subject_token_field_name, ""); // Empty for text format
@@ -2654,6 +2709,15 @@ mod tests {
             config.service_account_impersonation_url,
             Some("https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/test-sa@test-project.iam.gserviceaccount.com:generateAccessToken".to_string())
         );
+        assert_eq!(
+            config.access_boundary_url(None).as_deref(),
+            Some(
+                "https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/test-sa@test-project.iam.gserviceaccount.com/allowedLocations"
+            )
+        );
+        config.service_account_impersonation_url =
+            Some("https://custom-proxy.example.com/impersonate".to_string());
+        assert_eq!(config.access_boundary_url(None), None);
     }
 
     #[tokio::test]
