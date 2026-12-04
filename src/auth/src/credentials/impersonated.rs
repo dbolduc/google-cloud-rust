@@ -2232,7 +2232,7 @@ mod tests {
     }
 
     #[allow(deprecated)]
-    #[test_case(None, None, None, None; "omitted everywhere")]
+    #[test_case(None, None, None, Some(crate::constants::DEFAULT_UNIVERSE_DOMAIN); "omitted everywhere")]
     #[test_case(Some("outer.com"), None, None, Some("outer.com"); "outer only")]
     #[test_case(Some("outer.com"), Some(None), None, Some("outer.com"); "outer with null source")]
     #[test_case(Some("same.com"), Some(Some("same.com")), None, Some("same.com"); "matching outer and source")]
@@ -2254,6 +2254,7 @@ mod tests {
             builder = builder.with_universe_domain(ud);
         }
         let creds = builder.build()?;
+        assert_eq!(creds.try_universe_domain().await?.as_deref(), expected);
         assert_eq!(creds.universe_domain().await.as_deref(), expected);
         Ok(())
     }
@@ -3180,6 +3181,75 @@ mod tests {
             .build()?;
         let err = creds.try_universe_domain().await.unwrap_err();
         assert!(err.is_transient(), "{err:?}");
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[parallel]
+    async fn impersonated_universe_domain_delegation() -> TestResult {
+        use crate::constants::DEFAULT_UNIVERSE_DOMAIN;
+        use crate::credentials::tests::{
+            BothTestProvider, DefaultOnlyTestProvider, LegacyOnlyTestProvider, TryOnlyTestProvider,
+        };
+
+        async fn check(
+            source: Credentials,
+            expected_try: Option<Option<&str>>,
+            expected_legacy: Option<&str>,
+        ) -> TestResult {
+            let creds = Builder::from_source_credentials(source)
+                .with_target_principal("test-principal@example.iam.gserviceaccount.com")
+                .build()?;
+            match expected_try {
+                Some(expected) => {
+                    assert_eq!(creds.try_universe_domain().await?.as_deref(), expected);
+                }
+                None => assert!(creds.try_universe_domain().await.is_err()),
+            }
+            #[allow(deprecated)]
+            let legacy = creds.universe_domain().await;
+            assert_eq!(legacy.as_deref(), expected_legacy);
+            Ok(())
+        }
+
+        check(
+            Credentials::from(TryOnlyTestProvider(|| {
+                Ok(Some("custom-universe.com".to_string()))
+            })),
+            Some(Some("custom-universe.com")),
+            Some("custom-universe.com"),
+        )
+        .await?;
+        check(
+            Credentials::from(TryOnlyTestProvider(|| {
+                Err(crate::errors::CredentialsError::from_msg(
+                    true,
+                    "lookup failed",
+                ))
+            })),
+            None,
+            None,
+        )
+        .await?;
+        check(
+            Credentials::from(LegacyOnlyTestProvider(Some("legacy-universe.com"))),
+            Some(Some("legacy-universe.com")),
+            Some("legacy-universe.com"),
+        )
+        .await?;
+        check(
+            Credentials::from(DefaultOnlyTestProvider),
+            Some(Some(DEFAULT_UNIVERSE_DOMAIN)),
+            Some(DEFAULT_UNIVERSE_DOMAIN),
+        )
+        .await?;
+        check(
+            Credentials::from(BothTestProvider),
+            Some(Some("modern-universe.com")),
+            Some("modern-universe.com"),
+        )
+        .await?;
 
         Ok(())
     }

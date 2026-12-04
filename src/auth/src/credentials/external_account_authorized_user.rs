@@ -617,7 +617,10 @@ mod tests {
     async fn universe_domain() -> TestResult {
         let json = authorized_user_json("test-token-url".to_string());
         let creds = Builder::new(json.clone()).build()?;
-        assert_eq!(creds.universe_domain().await, None);
+        assert_eq!(
+            creds.universe_domain().await.as_deref(),
+            Some(DEFAULT_UNIVERSE_DOMAIN)
+        );
 
         let mut json = json;
         json["universe_domain"] = "my-universe.com".into();

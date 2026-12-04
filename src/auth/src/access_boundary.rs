@@ -378,7 +378,7 @@ where
     }
 
     async fn universe_domain(&self) -> Option<String> {
-        self.credentials.universe_domain().await
+        self.try_universe_domain().await.ok().flatten()
     }
 
     async fn try_universe_domain(&self) -> Result<Option<String>> {
@@ -1525,6 +1525,84 @@ pub(crate) mod tests {
         );
 
         Ok(())
+    }
+
+    #[tokio::test]
+    #[parallel]
+    async fn credentials_with_access_boundary_universe_domain_delegation() {
+        use crate::constants::DEFAULT_UNIVERSE_DOMAIN;
+        use crate::credentials::Credentials;
+        use crate::credentials::tests::{
+            BothTestProvider, DefaultOnlyTestProvider, LegacyOnlyTestProvider, TryOnlyTestProvider,
+        };
+        use crate::errors::CredentialsError;
+
+        async fn check<T>(
+            provider: T,
+            expected_try: Option<Option<&str>>,
+            expected_legacy: Option<&str>,
+        ) where
+            T: dynamic::AccessTokenCredentialsProvider + 'static,
+        {
+            let wrapped = CredentialsWithAccessBoundary::new(provider, None);
+            match expected_try {
+                Some(expected) => {
+                    assert_eq!(
+                        wrapped.try_universe_domain().await.unwrap().as_deref(),
+                        expected
+                    );
+                }
+                None => assert!(wrapped.try_universe_domain().await.is_err()),
+            }
+            #[allow(deprecated)]
+            let legacy = wrapped.universe_domain().await;
+            assert_eq!(legacy.as_deref(), expected_legacy);
+
+            let creds = Credentials::from(wrapped);
+            match expected_try {
+                Some(expected) => {
+                    assert_eq!(
+                        creds.try_universe_domain().await.unwrap().as_deref(),
+                        expected
+                    );
+                }
+                None => assert!(creds.try_universe_domain().await.is_err()),
+            }
+            #[allow(deprecated)]
+            let creds_legacy = creds.universe_domain().await;
+            assert_eq!(creds_legacy.as_deref(), expected_legacy);
+        }
+
+        check(
+            TryOnlyTestProvider(|| Ok(Some("custom-universe.com".to_string()))),
+            Some(Some("custom-universe.com")),
+            Some("custom-universe.com"),
+        )
+        .await;
+        check(
+            TryOnlyTestProvider(|| Err(CredentialsError::from_msg(true, "lookup failed"))),
+            None,
+            None,
+        )
+        .await;
+        check(
+            LegacyOnlyTestProvider(Some("legacy-universe.com")),
+            Some(Some("legacy-universe.com")),
+            Some("legacy-universe.com"),
+        )
+        .await;
+        check(
+            DefaultOnlyTestProvider,
+            Some(Some(DEFAULT_UNIVERSE_DOMAIN)),
+            Some(DEFAULT_UNIVERSE_DOMAIN),
+        )
+        .await;
+        check(
+            BothTestProvider,
+            Some(Some("modern-universe.com")),
+            Some("modern-universe.com"),
+        )
+        .await;
     }
 
     /// Makes the tests go faster.

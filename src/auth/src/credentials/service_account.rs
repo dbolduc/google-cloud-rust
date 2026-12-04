@@ -909,7 +909,10 @@ mod tests {
         let credentials = Builder::new(json_value).build()?;
 
         let universe_domain = credentials.universe_domain().await;
-        assert_eq!(universe_domain, None);
+        assert_eq!(
+            universe_domain.as_deref(),
+            Some(crate::constants::DEFAULT_UNIVERSE_DOMAIN)
+        );
 
         // SA key with universe_domain
         let json_value = json!({

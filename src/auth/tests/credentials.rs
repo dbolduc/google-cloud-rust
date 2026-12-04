@@ -441,7 +441,7 @@ mod tests {
         };
         #[allow(deprecated)]
         let ud = creds.universe_domain().await;
-        assert_eq!(ud, None);
+        assert_eq!(ud.as_deref(), Some("googleapis.com"));
 
         Ok(())
     }
@@ -486,7 +486,10 @@ mod tests {
             creds.headers(Extensions::new()).await?,
             cached_headers_clone
         );
-        assert_eq!(creds.universe_domain().await, None);
+        assert_eq!(
+            creds.universe_domain().await.as_deref(),
+            Some("googleapis.com")
+        );
 
         Ok(())
     }

@@ -182,16 +182,15 @@ impl Credentials {
     /// cloud or a sovereign/air-gapped deployment. The universe domain is used to
     /// construct base URLs for API endpoints within that environment.
     ///
-    /// By default, this returns `None`, which means the default universe domain of
-    /// `googleapis.com`. You should only override this if your application is operating
-    /// within a custom Cloud universe and needs to direct authentication and service
-    /// requests to a different base endpoint.
+    /// Delegates to [`Self::try_universe_domain`], converting errors into `None`.
+    /// When `None` is returned, callers typically assume the default universe
+    /// domain of `googleapis.com`.
     #[deprecated(
         since = "1.20.0",
         note = "use `try_universe_domain` instead; `universe_domain` hides errors as `None`."
     )]
     pub async fn universe_domain(&self) -> Option<String> {
-        self.inner.universe_domain().await
+        self.try_universe_domain().await.ok().flatten()
     }
 
     /// Retrieves the universe domain associated with the credentials,
@@ -260,7 +259,7 @@ impl CredentialsProvider for AccessTokenCredentials {
     }
 
     async fn universe_domain(&self) -> Option<String> {
-        self.inner.universe_domain().await
+        self.try_universe_domain().await.ok().flatten()
     }
 
     async fn try_universe_domain(&self) -> Result<Option<String>> {
@@ -1044,6 +1043,10 @@ pub mod testing {
         async fn universe_domain(&self) -> Option<String> {
             None
         }
+
+        async fn try_universe_domain(&self) -> Result<Option<String>> {
+            Ok(None)
+        }
     }
 }
 
@@ -1501,6 +1504,7 @@ pub(crate) mod tests {
     #[allow(deprecated)]
     async fn error_credentials(retryable: bool) {
         let credentials = super::testing::error_credentials(retryable);
+        assert_eq!(credentials.try_universe_domain().await.unwrap(), None);
         assert!(
             credentials.universe_domain().await.is_none(),
             "{credentials:?}"
@@ -1743,7 +1747,186 @@ pub(crate) mod tests {
         );
         #[allow(deprecated)]
         let legacy = creds.universe_domain().await;
-        assert_eq!(legacy, None);
+        assert_eq!(legacy.as_deref(), Some("custom-universe.com"));
         Ok(())
+    }
+
+    #[derive(Debug)]
+    pub(crate) struct TryOnlyTestProvider(pub(crate) fn() -> Result<Option<String>>);
+
+    impl CredentialsProvider for TryOnlyTestProvider {
+        async fn headers(&self, _extensions: Extensions) -> Result<CacheableResource<HeaderMap>> {
+            unreachable!()
+        }
+
+        async fn try_universe_domain(&self) -> Result<Option<String>> {
+            (self.0)()
+        }
+    }
+
+    impl AccessTokenCredentialsProvider for TryOnlyTestProvider {
+        async fn access_token(&self) -> Result<AccessToken> {
+            unreachable!()
+        }
+    }
+
+    #[derive(Debug)]
+    pub(crate) struct LegacyOnlyTestProvider(pub(crate) Option<&'static str>);
+
+    impl CredentialsProvider for LegacyOnlyTestProvider {
+        async fn headers(&self, _extensions: Extensions) -> Result<CacheableResource<HeaderMap>> {
+            unreachable!()
+        }
+
+        async fn universe_domain(&self) -> Option<String> {
+            self.0.map(str::to_string)
+        }
+    }
+
+    impl AccessTokenCredentialsProvider for LegacyOnlyTestProvider {
+        async fn access_token(&self) -> Result<AccessToken> {
+            unreachable!()
+        }
+    }
+
+    #[derive(Debug)]
+    pub(crate) struct DefaultOnlyTestProvider;
+
+    impl CredentialsProvider for DefaultOnlyTestProvider {
+        async fn headers(&self, _extensions: Extensions) -> Result<CacheableResource<HeaderMap>> {
+            unreachable!()
+        }
+    }
+
+    impl AccessTokenCredentialsProvider for DefaultOnlyTestProvider {
+        async fn access_token(&self) -> Result<AccessToken> {
+            unreachable!()
+        }
+    }
+
+    #[derive(Debug)]
+    pub(crate) struct BothTestProvider;
+
+    impl CredentialsProvider for BothTestProvider {
+        async fn headers(&self, _extensions: Extensions) -> Result<CacheableResource<HeaderMap>> {
+            unreachable!()
+        }
+
+        async fn universe_domain(&self) -> Option<String> {
+            Some("legacy-universe.com".to_string())
+        }
+
+        async fn try_universe_domain(&self) -> Result<Option<String>> {
+            Ok(Some("modern-universe.com".to_string()))
+        }
+    }
+
+    impl AccessTokenCredentialsProvider for BothTestProvider {
+        async fn access_token(&self) -> Result<AccessToken> {
+            unreachable!()
+        }
+    }
+
+    async fn assert_provider_universe_domain<P>(
+        provider: P,
+        expected_try: Option<Option<&str>>,
+        expected_legacy: Option<&str>,
+    ) where
+        P: AccessTokenCredentialsProvider + Send + Sync + 'static,
+    {
+        let atc = AccessTokenCredentials::from(provider);
+        match expected_try {
+            Some(expected) => {
+                assert_eq!(
+                    atc.try_universe_domain().await.unwrap().as_deref(),
+                    expected
+                );
+            }
+            None => {
+                assert!(atc.try_universe_domain().await.is_err());
+            }
+        }
+        #[allow(deprecated)]
+        let atc_legacy = atc.universe_domain().await;
+        assert_eq!(atc_legacy.as_deref(), expected_legacy);
+
+        let creds = Credentials::from(atc);
+        match expected_try {
+            Some(expected) => {
+                assert_eq!(
+                    creds.try_universe_domain().await.unwrap().as_deref(),
+                    expected
+                );
+            }
+            None => {
+                assert!(creds.try_universe_domain().await.is_err());
+            }
+        }
+        #[allow(deprecated)]
+        let creds_legacy = creds.universe_domain().await;
+        assert_eq!(creds_legacy.as_deref(), expected_legacy);
+    }
+
+    #[tokio::test]
+    async fn universe_domain_delegation_across_provider_implementations() {
+        use crate::constants::DEFAULT_UNIVERSE_DOMAIN;
+
+        assert_provider_universe_domain(
+            TryOnlyTestProvider(|| Ok(Some("custom-universe.com".to_string()))),
+            Some(Some("custom-universe.com")),
+            Some("custom-universe.com"),
+        )
+        .await;
+
+        assert_provider_universe_domain(TryOnlyTestProvider(|| Ok(None)), Some(None), None).await;
+
+        assert_provider_universe_domain(
+            TryOnlyTestProvider(|| Err(CredentialsError::from_msg(true, "lookup failed"))),
+            None,
+            None,
+        )
+        .await;
+
+        assert_provider_universe_domain(
+            LegacyOnlyTestProvider(Some("legacy-universe.com")),
+            Some(Some("legacy-universe.com")),
+            Some("legacy-universe.com"),
+        )
+        .await;
+
+        assert_provider_universe_domain(
+            LegacyOnlyTestProvider(None),
+            Some(Some(DEFAULT_UNIVERSE_DOMAIN)),
+            Some(DEFAULT_UNIVERSE_DOMAIN),
+        )
+        .await;
+
+        assert_provider_universe_domain(
+            DefaultOnlyTestProvider,
+            Some(Some(DEFAULT_UNIVERSE_DOMAIN)),
+            Some(DEFAULT_UNIVERSE_DOMAIN),
+        )
+        .await;
+
+        assert_provider_universe_domain(
+            BothTestProvider,
+            Some(Some("modern-universe.com")),
+            Some("modern-universe.com"),
+        )
+        .await;
+
+        // Also verify direct `Credentials::from` without an intermediate `AccessTokenCredentials`.
+        let direct_default = Credentials::from(DefaultOnlyTestProvider);
+        assert_eq!(
+            direct_default
+                .try_universe_domain()
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(DEFAULT_UNIVERSE_DOMAIN)
+        );
+        #[allow(deprecated)]
+        let direct_legacy = direct_default.universe_domain().await;
+        assert_eq!(direct_legacy.as_deref(), Some(DEFAULT_UNIVERSE_DOMAIN));
     }
 }
