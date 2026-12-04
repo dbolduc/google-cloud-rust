@@ -23,22 +23,25 @@ pub(crate) async fn resolve(
     cred: &Credentials,
 ) -> Result<String> {
     let env_universe = read_env_universe_domain()?;
-    let cred_universe = cred.try_universe_domain().await.map_err(Error::cred)?;
     let client_universe = env_universe
         .as_deref()
         .or(universe_domain_client_override)
         .unwrap_or(DEFAULT_UNIVERSE_DOMAIN);
+    let client_universe = normalize_universe_domain(client_universe)
+        .ok_or_else(|| Error::transport("invalid universe domain"))?;
 
-    if let Some(cred_universe) = cred_universe.as_deref()
-        && cred_universe != client_universe
-    {
-        return Err(Error::universe_domain_mismatch(
-            client_universe,
-            cred_universe,
-        ));
+    if let Some(cred_universe) = cred.try_universe_domain().await.map_err(Error::cred)? {
+        let cred_universe = normalize_universe_domain(&cred_universe)
+            .ok_or_else(|| Error::cred("invalid credential universe domain"))?;
+        if cred_universe != client_universe {
+            return Err(Error::universe_domain_mismatch(
+                &client_universe,
+                &cred_universe,
+            ));
+        }
     }
 
-    Ok(client_universe.to_string())
+    Ok(client_universe)
 }
 
 fn read_env_universe_domain() -> Result<Option<String>> {
@@ -48,6 +51,22 @@ fn read_env_universe_domain() -> Result<Option<String>> {
         Err(std::env::VarError::NotPresent) => Ok(None),
         Err(e @ std::env::VarError::NotUnicode(_)) => Err(Error::transport(e)),
     }
+}
+
+fn normalize_universe_domain(raw: &str) -> Option<String> {
+    let domain = raw.trim();
+    let domain = domain.strip_suffix('.').unwrap_or(domain);
+    if domain.is_empty()
+        || domain.starts_with('.')
+        || domain.ends_with('.')
+        || domain.contains("..")
+        || domain.chars().any(|c| {
+            c.is_whitespace() || c.is_control() || matches!(c, '/' | '\\' | '@' | ':' | '?' | '#')
+        })
+    {
+        return None;
+    }
+    Some(domain.to_ascii_lowercase())
 }
 
 #[cfg(test)]
@@ -82,6 +101,26 @@ mod tests {
         Credentials::from(provider)
     }
 
+    #[test_case("googleapis.com", Some("googleapis.com"); "canonical")]
+    #[test_case("  MY-TPC.COM. \t", Some("my-tpc.com"); "trimmed lowercased trailing dot")]
+    #[test_case("", None; "empty")]
+    #[test_case("   ", None; "whitespace only")]
+    #[test_case(".", None; "single dot")]
+    #[test_case("my-tpc.com..", None; "double trailing dot")]
+    #[test_case(".my-tpc.com", None; "leading dot")]
+    #[test_case("my..tpc.com", None; "empty label")]
+    #[test_case("my tpc.com", None; "internal whitespace")]
+    #[test_case("my-tpc.com\r\nX-Evil: 1", None; "control chars")]
+    #[test_case("my-tpc.com/path", None; "slash")]
+    #[test_case("my-tpc.com\\path", None; "backslash")]
+    #[test_case("my-tpc.com@evil.com", None; "userinfo")]
+    #[test_case("my-tpc.com:8443", None; "port")]
+    #[test_case("my-tpc.com?a=b", None; "query")]
+    #[test_case("my-tpc.com#frag", None; "fragment")]
+    fn test_normalize_universe_domain(raw: &str, expected: Option<&str>) {
+        assert_eq!(normalize_universe_domain(raw).as_deref(), expected);
+    }
+
     #[tokio::test]
     #[test_case(None, None, None, DEFAULT_UNIVERSE_DOMAIN; "default")]
     #[test_case(Some("universe.com"), None, Some("universe.com"), "universe.com"; "env var only")]
@@ -90,6 +129,9 @@ mod tests {
     #[test_case(Some("env.com"), Some("client.com"), Some("env.com"), "env.com"; "env var overrides client override")]
     #[test_case(Some(""), None, Some(DEFAULT_UNIVERSE_DOMAIN), DEFAULT_UNIVERSE_DOMAIN; "empty env var falls back to default")]
     #[test_case(Some(""), Some("universe.com"), Some("universe.com"), "universe.com"; "empty env var falls back to client override")]
+    #[test_case(Some("  UNIVERSE.COM. "), None, Some("universe.com"), "universe.com"; "env var normalized")]
+    #[test_case(None, Some("Universe.Com."), Some("UNIVERSE.COM"), "universe.com"; "client override and cred normalized")]
+    #[test_case(None, Some("GOOGLEAPIS.COM."), Some(DEFAULT_UNIVERSE_DOMAIN), DEFAULT_UNIVERSE_DOMAIN; "normalized GDU matches default cred")]
     #[serial]
     async fn universe_domain_resolve_success(
         env_domain: Option<&str>,
@@ -115,6 +157,7 @@ mod tests {
     #[test_case(Some("test.com"), None, Some("universe.com"); "env var override mismatch")]
     #[test_case(None, Some("universe.com"), Some(DEFAULT_UNIVERSE_DOMAIN); "client override only mismatch")]
     #[test_case(Some(""), None, Some("universe.com"); "empty env var defaults to GDU and mismatches custom cred")]
+    #[test_case(None, Some("TEST.COM."), Some("UNIVERSE.COM."); "normalized mismatch")]
     #[serial]
     async fn universe_domain_resolve_failure(
         env_domain: Option<&str>,
@@ -129,6 +172,48 @@ mod tests {
 
         let err = resolve(client_override, &cred).await.unwrap_err();
         assert!(err.is_universe_domain_mismatch(), "{err:?}");
+        let expected_client = normalize_universe_domain(
+            env_domain
+                .filter(|s| !s.is_empty())
+                .or(client_override)
+                .unwrap_or(DEFAULT_UNIVERSE_DOMAIN),
+        )
+        .unwrap();
+        let expected_cred = normalize_universe_domain(cred_domain.unwrap()).unwrap();
+        let msg = err.to_string();
+        assert!(
+            msg.contains(&expected_client) && msg.contains(&expected_cred),
+            "{msg}"
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[test_case(None, Some(""), None, true; "empty client override")]
+    #[test_case(Some("   "), None, None, true; "whitespace env var")]
+    #[test_case(None, Some("tpc.example/path"), None, true; "malformed client override")]
+    #[test_case(None, None, Some(""), false; "empty cred domain")]
+    #[test_case(None, None, Some("tpc.example/path"), false; "malformed cred domain")]
+    #[serial]
+    async fn universe_domain_resolve_invalid(
+        env_domain: Option<&str>,
+        client_override: Option<&str>,
+        cred_domain: Option<&str>,
+        expect_transport: bool,
+    ) -> TestResult {
+        let _env = match env_domain {
+            Some(domain) => ScopedEnv::set(UNIVERSE_DOMAIN_VAR, domain),
+            None => ScopedEnv::remove(UNIVERSE_DOMAIN_VAR),
+        };
+        let cred = mock_credentials(cred_domain);
+
+        let err = resolve(client_override, &cred).await.unwrap_err();
+        if expect_transport {
+            assert!(err.is_transport(), "{err:?}");
+        } else {
+            assert!(err.is_default_credentials(), "{err:?}");
+        }
 
         Ok(())
     }
@@ -189,6 +274,7 @@ mod tests {
     #[test_case(None, None, DEFAULT_UNIVERSE_DOMAIN; "default universe")]
     #[test_case(Some(""), None, DEFAULT_UNIVERSE_DOMAIN; "empty env var defaults to GDU")]
     #[test_case(None, Some("universe.com"), "universe.com"; "custom client override")]
+    #[test_case(None, Some("  UNIVERSE.COM. "), "universe.com"; "normalized client override")]
     #[test_case(Some("universe.com"), None, "universe.com"; "custom env var")]
     #[serial]
     async fn universe_domain_resolve_credentials_none(
@@ -221,6 +307,26 @@ mod tests {
         let universe_domain = resolve(client_override, &cred).await?;
         assert_eq!(universe_domain, expected);
 
+        Ok(())
+    }
+
+    #[cfg(feature = "_internal-http-client")]
+    #[tokio::test]
+    #[serial]
+    async fn universe_domain_resolve_matches_host_helpers() -> TestResult {
+        let _env = ScopedEnv::remove(UNIVERSE_DOMAIN_VAR);
+        let cred = mock_credentials(Some("my-tpc.com."));
+        let ud = resolve(Some("  MY-TPC.COM. "), &cred).await?;
+        assert_eq!(ud, "my-tpc.com");
+        assert!(crate::host::is_service_host_in_universe(
+            "storage.my-tpc.com",
+            "https://storage.googleapis.com",
+            &ud,
+        ));
+        assert_eq!(
+            crate::host::header(None, "https://storage.googleapis.com", &ud)?,
+            "storage.my-tpc.com"
+        );
         Ok(())
     }
 }
