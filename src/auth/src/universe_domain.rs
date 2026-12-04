@@ -15,6 +15,23 @@
 use crate::Result;
 use crate::constants::DEFAULT_UNIVERSE_DOMAIN;
 use crate::credentials::Credentials;
+use crate::errors::CredentialsError;
+
+fn normalize_universe_domain(raw: &str) -> Option<String> {
+    let domain = raw.trim();
+    let domain = domain.strip_suffix('.').unwrap_or(domain);
+    if domain.is_empty()
+        || domain.starts_with('.')
+        || domain.ends_with('.')
+        || domain.contains("..")
+        || domain.chars().any(|c| {
+            c.is_whitespace() || c.is_control() || matches!(c, '/' | '\\' | '@' | ':' | '?' | '#')
+        })
+    {
+        return None;
+    }
+    Some(domain.to_ascii_lowercase())
+}
 
 /// Returns `true` if the given universe domain is the default universe (`googleapis.com`).
 ///
@@ -22,26 +39,32 @@ use crate::credentials::Credentials;
 /// universe (e.g., `googleapis.com`). For example, Regional Access Boundaries should be disabled,
 /// and User Account credentials should return an error when running outside the default universe.
 pub(crate) fn is_default_universe_domain(universe_domain: &str) -> bool {
-    universe_domain == DEFAULT_UNIVERSE_DOMAIN
+    normalize_universe_domain(universe_domain).as_deref() == Some(DEFAULT_UNIVERSE_DOMAIN)
 }
 
 /// Resolves the effective universe domain for a credential, defaulting to
 /// [`DEFAULT_UNIVERSE_DOMAIN`] when none is configured and propagating lookup errors.
 pub(crate) async fn resolve(cred: &Credentials) -> Result<String> {
-    let cred_universe = cred.try_universe_domain().await?;
-    Ok(cred_universe.unwrap_or_else(|| DEFAULT_UNIVERSE_DOMAIN.to_string()))
+    match cred.try_universe_domain().await? {
+        Some(raw) => normalize_universe_domain(&raw)
+            .ok_or_else(|| CredentialsError::from_msg(false, "invalid credential universe domain")),
+        None => Ok(DEFAULT_UNIVERSE_DOMAIN.to_string()),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::credentials::{CacheableResource, CredentialsProvider};
-    use crate::errors::CredentialsError;
     use http::{Extensions, HeaderMap};
     use test_case::test_case;
 
     #[test_case(DEFAULT_UNIVERSE_DOMAIN, true)]
+    #[test_case("GOOGLEAPIS.COM", true)]
+    #[test_case(" googleapis.com. ", true)]
+    #[test_case("googleapis.com..", false)]
     #[test_case("some-universe-domain.com", false)]
+    #[test_case("", false)]
     fn test_is_default_universe_domain(universe_domain: &str, expected: bool) {
         assert_eq!(is_default_universe_domain(universe_domain), expected);
     }
@@ -56,13 +79,30 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_resolve_custom() -> anyhow::Result<()> {
+    #[test_case("my-custom-universe.com", "my-custom-universe.com")]
+    #[test_case("  MY-CUSTOM-UNIVERSE.COM. ", "my-custom-universe.com")]
+    #[test_case("GOOGLEAPIS.COM.", DEFAULT_UNIVERSE_DOMAIN)]
+    async fn test_resolve_custom(raw: &str, expected: &str) -> anyhow::Result<()> {
         let mut mock = crate::credentials::tests::MockCredentials::new();
-        mock.expect_universe_domain()
-            .return_once(|| Some("my-custom-universe.com".to_string()));
+        let raw = raw.to_string();
+        mock.expect_universe_domain().return_once(move || Some(raw));
         let creds = Credentials::from(mock);
-        assert_eq!(resolve(&creds).await?, "my-custom-universe.com");
+        assert_eq!(resolve(&creds).await?, expected);
         Ok(())
+    }
+
+    #[tokio::test]
+    #[test_case("")]
+    #[test_case("   ")]
+    #[test_case("my-tpc.com..")]
+    #[test_case("my-tpc.com/path")]
+    async fn test_resolve_invalid(raw: &str) {
+        let mut mock = crate::credentials::tests::MockCredentials::new();
+        let raw = raw.to_string();
+        mock.expect_universe_domain().return_once(move || Some(raw));
+        let creds = Credentials::from(mock);
+        let err = resolve(&creds).await.unwrap_err();
+        assert!(!err.is_transient(), "{err:?}");
     }
 
     #[tokio::test]
