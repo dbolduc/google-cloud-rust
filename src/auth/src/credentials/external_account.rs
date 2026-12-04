@@ -797,10 +797,10 @@ impl Builder {
 
         let creds = config.make_credentials(self.quota_project_id, self.retry_builder);
 
-        Ok(CredentialsWithAccessBoundary::new(
-            creds,
-            access_boundary_url,
-        ))
+        match access_boundary_url {
+            Some(url) => Ok(CredentialsWithAccessBoundary::new(creds, url)),
+            None => Ok(CredentialsWithAccessBoundary::new_no_op(creds)),
+        }
     }
 }
 

@@ -629,7 +629,7 @@ impl Builder {
 
         Ok(CredentialsWithAccessBoundary::new(
             creds,
-            Some(access_boundary_url),
+            access_boundary_url,
         ))
     }
 
@@ -838,14 +838,23 @@ fn build_signer_from_json(json: Value) -> BuildResult<Option<crate::signer::Sign
     Ok(None)
 }
 
-fn extract_client_email(service_account_impersonation_url: &str) -> BuildResult<String> {
-    let mut parts = service_account_impersonation_url.split("/serviceAccounts/");
-    match (parts.nth(1), parts.next()) {
-        (Some(email), None) => Ok(email.trim_end_matches(":generateAccessToken").to_string()),
-        _ => Err(BuilderError::parsing(
-            "invalid service account impersonation URL",
-        )),
+pub(crate) fn extract_client_email(service_account_impersonation_url: &str) -> BuildResult<String> {
+    let err = || BuilderError::parsing("invalid service account impersonation URL");
+    let url = url::Url::parse(service_account_impersonation_url).map_err(|_| err())?;
+    let mut parts = url.path().split("/serviceAccounts/");
+    let segment = match (parts.nth(1), parts.next()) {
+        (Some(segment), None) if !segment.contains('/') => segment,
+        _ => return Err(err()),
+    };
+    let email = match segment.rsplit_once(':') {
+        Some((_, "")) => return Err(err()),
+        Some((email, suffix)) if !suffix.contains('@') => email,
+        _ => segment,
+    };
+    if email.is_empty() || matches!(email, "." | "..") {
+        return Err(err());
     }
+    Ok(email.to_string())
 }
 
 pub(crate) fn build_components_from_credentials(
@@ -3082,14 +3091,20 @@ mod tests {
         Ok(())
     }
 
-    #[test_case(ImpersonationUrlKind::TargetPrincipal("test@example.com".to_string()), "test@example.com" ; "target principal")]
-    #[test_case(ImpersonationUrlKind::Exact("https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/test@example.com:generateAccessToken".to_string()), "test@example.com" ; "exact url")]
-    fn impersonation_url_client_email(kind: ImpersonationUrlKind, expected: &str) {
+    #[test_case(ImpersonationUrlKind::TargetPrincipal("test@example.com".to_string()), Some("test@example.com") ; "target principal")]
+    #[test_case(ImpersonationUrlKind::Exact("https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/test@example.com:generateAccessToken".to_string()), Some("test@example.com") ; "exact url")]
+    #[test_case(ImpersonationUrlKind::Exact("https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/example.com:my-proj@appspot.gserviceaccount.com:generateAccessToken?next=/serviceAccounts/other".to_string()), Some("example.com:my-proj@appspot.gserviceaccount.com") ; "domain scoped sa with query")]
+    #[test_case(ImpersonationUrlKind::Exact("https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/example.com:my-proj@appspot.gserviceaccount.com".to_string()), Some("example.com:my-proj@appspot.gserviceaccount.com") ; "domain scoped sa without method")]
+    #[test_case(ImpersonationUrlKind::Exact("https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/test@example.com:generateIdToken".to_string()), Some("test@example.com") ; "generate id token suffix")]
+    #[test_case(ImpersonationUrlKind::Exact("https://example.com/impersonate?next=/serviceAccounts/test@example.com:generateAccessToken".to_string()), None ; "service accounts in query only")]
+    #[test_case(ImpersonationUrlKind::Exact("https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/:generateAccessToken".to_string()), None ; "empty email")]
+    #[test_case(ImpersonationUrlKind::Exact("https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/..:generateAccessToken".to_string()), None ; "dot dot principal")]
+    fn impersonation_url_client_email(kind: ImpersonationUrlKind, expected: Option<&str>) {
         let impersonation_url = ImpersonationUrl {
             endpoint: None,
             kind,
         };
-        assert_eq!(impersonation_url.client_email().unwrap(), expected);
+        assert_eq!(impersonation_url.client_email().ok().as_deref(), expected);
     }
 
     #[test_case(ImpersonationUrl::target_principal("user@example.com".to_string()), "googleapis.com", None, "https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/user@example.com:generateAccessToken" ; "target principal default universe")]

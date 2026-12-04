@@ -367,10 +367,10 @@ impl Builder {
             universe_domain,
         };
 
-        Ok(CredentialsWithAccessBoundary::new(
-            creds,
-            access_boundary_url,
-        ))
+        match access_boundary_url {
+            Some(url) => Ok(CredentialsWithAccessBoundary::new(creds, url)),
+            None => Ok(CredentialsWithAccessBoundary::new_no_op(creds)),
+        }
     }
 }
 
@@ -594,6 +594,10 @@ mod tests {
             let err = Builder::new(json).build().unwrap_err();
             assert!(err.is_parsing(), "{required_field}: {err:?}");
         }
+        // Omitting optional `audience` uses `new_no_op()` without requiring a Tokio runtime.
+        let mut no_audience = json_full;
+        no_audience["audience"].take();
+        assert!(Builder::new(no_audience).build().is_ok());
     }
 
     #[test]
