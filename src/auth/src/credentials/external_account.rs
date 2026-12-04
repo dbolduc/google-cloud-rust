@@ -125,6 +125,7 @@ use crate::headers_util::AuthHeadersBuilder;
 use crate::retry::Builder as RetryTokenProviderBuilder;
 use crate::token::{CachedTokenProvider, Token, TokenProvider};
 use crate::token_cache::TokenCache;
+use crate::universe_domain::is_default_universe_domain;
 use crate::{BuildResult, Result};
 use google_cloud_gax::backoff_policy::BackoffPolicyArg;
 use google_cloud_gax::retry_policy::RetryPolicyArg;
@@ -792,8 +793,14 @@ impl Builder {
 
         let config: ExternalAccountConfig = file.into();
 
-        let access_boundary_url =
-            external_account_lookup_url(&config.audience, self.iam_endpoint_override.as_deref());
+        let access_boundary_url = config
+            .universe_domain
+            .as_deref()
+            .is_none_or(is_default_universe_domain)
+            .then(|| {
+                external_account_lookup_url(&config.audience, self.iam_endpoint_override.as_deref())
+            })
+            .flatten();
 
         let creds = config.make_credentials(self.quota_project_id, self.retry_builder);
 
@@ -2578,9 +2585,17 @@ mod tests {
             .trim_end_matches('/')
             .to_string();
 
+        assert!(
+            Builder::new(contents.clone())
+                .with_universe_domain("my-universe.com")
+                .build_credentials()?
+                .is_no_op()
+        );
+
         let creds = Builder::new(contents)
             .maybe_iam_endpoint_override(Some(iam_endpoint))
             .build_credentials()?;
+        assert!(!creds.is_no_op());
 
         // Trigger the lazy refresh task and wait for it to update.
         let _ = creds.headers(Extensions::new()).await?;

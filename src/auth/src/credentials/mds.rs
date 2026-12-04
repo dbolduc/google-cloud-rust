@@ -80,6 +80,7 @@ use crate::mds::client::Client as MDSClient;
 use crate::retry::{Builder as RetryTokenProviderBuilder, TokenProviderWithRetry};
 use crate::token::{CachedTokenProvider, Token, TokenProvider};
 use crate::token_cache::TokenCache;
+use crate::universe_domain::is_default_universe_domain;
 use crate::{BuildResult, Result};
 use async_trait::async_trait;
 use google_cloud_gax::backoff_policy::{BackoffPolicy, BackoffPolicyArg};
@@ -357,7 +358,12 @@ impl Builder {
             retry_throttler,
             retry_policy,
         };
-        if !is_access_boundary_enabled {
+        if !is_access_boundary_enabled
+            || !mdsc
+                .universe_domain_override
+                .as_deref()
+                .is_none_or(is_default_universe_domain)
+        {
             return Ok(CredentialsWithAccessBoundary::new_no_op(mdsc));
         }
         Ok(CredentialsWithAccessBoundary::new_for_mds(
@@ -1209,9 +1215,10 @@ mod tests {
     async fn get_universe_domain_override() -> TestResult {
         let creds = Builder::default()
             .with_universe_domain("my-universe-domain.com")
-            .without_access_boundary()
-            .build()?;
-        let universe_domain = creds.universe_domain().await;
+            .build_credentials()?;
+        #[cfg(google_cloud_unstable_trust_boundaries)]
+        assert!(creds.is_no_op());
+        let universe_domain = Credentials::from(creds).universe_domain().await;
         assert_eq!(universe_domain.as_deref(), Some("my-universe-domain.com"));
         Ok(())
     }
