@@ -27,6 +27,7 @@ use google_cloud_gax::exponential_backoff::ExponentialBackoff;
 use google_cloud_gax::retry_loop_internal::retry_loop;
 use google_cloud_gax::retry_policy::{Aip194Strict, RetryPolicy, RetryPolicyExt};
 use google_cloud_gax::retry_throttler::{AdaptiveThrottler, RetryThrottlerArg};
+use http::header::AUTHORIZATION;
 use http::{Extensions, HeaderMap, HeaderValue};
 use reqwest::Client;
 use std::clone::Clone;
@@ -535,12 +536,12 @@ where
         let creds = self.credentials;
         let url = self.url;
         let inner = async move |d| {
-            let headers = creds
-                .headers(Extensions::new())
+            let token = creds
+                .access_token()
                 .await
                 .map_err(GaxError::authentication)?;
 
-            let attempt = self::fetch_access_boundary_call(&client, &url, headers);
+            let attempt = self::fetch_access_boundary_call(&client, &url, token);
             match d {
                 Some(timeout) => match tokio::time::timeout(timeout, attempt).await {
                     Ok(r) => r,
@@ -565,18 +566,15 @@ where
 async fn fetch_access_boundary_call(
     client: &Client,
     url: &str,
-    headers: CacheableResource<HeaderMap>,
+    token: AccessToken,
 ) -> GaxResult<AllowedLocationsResponse> {
-    let headers = match headers {
-        CacheableResource::New { data, .. } => data,
-        CacheableResource::NotModified => {
-            unreachable!("requested access boundary without a caching etag")
-        }
-    };
+    let mut auth_header = HeaderValue::from_str(&format!("Bearer {}", token.token))
+        .map_err(|e| GaxError::authentication(errors::non_retryable(e)))?;
+    auth_header.set_sensitive(true);
 
     let resp = client
         .get(url)
-        .headers(headers)
+        .header(AUTHORIZATION, auth_header)
         .send()
         .await
         .map_err(GaxError::io)?;
@@ -772,6 +770,11 @@ pub(crate) mod tests {
                 data: headers,
             })
         });
+        mock.expect_access_token().returning(|| {
+            Ok(AccessToken {
+                token: "test-token".to_string(),
+            })
+        });
         mock.expect_universe_domain()
             .returning(|| Some(crate::constants::DEFAULT_UNIVERSE_DOMAIN.to_string()));
 
@@ -830,6 +833,11 @@ pub(crate) mod tests {
                 data: headers,
             })
         });
+        mock.expect_access_token().returning(|| {
+            Ok(AccessToken {
+                token: "test-token".to_string(),
+            })
+        });
         mock.expect_universe_domain()
             .returning(|| Some(crate::constants::DEFAULT_UNIVERSE_DOMAIN.to_string()));
 
@@ -863,23 +871,22 @@ pub(crate) mod tests {
     async fn test_fetch_access_boundary_empty() -> TestResult {
         let server = Server::run();
         server.expect(
-            Expectation::matching(request::method_path("GET", "/allowedLocations")).respond_with(
-                json_encoded(json!({
-                    "encodedLocations": "",
-                    "locations": []
-                })),
-            ),
+            Expectation::matching(all_of![
+                request::method_path("GET", "/allowedLocations"),
+                request::headers(contains(("authorization", "Bearer test-token"))),
+                request::headers(not(contains(("x-goog-user-project", any())))),
+            ])
+            .respond_with(json_encoded(json!({
+                "encodedLocations": "",
+                "locations": []
+            }))),
         );
 
         let mut mock = MockCredentials::new();
-        mock.expect_headers().return_once(|_extensions| {
-            let headers = HeaderMap::from_iter([(
-                AUTHORIZATION,
-                HeaderValue::from_static("Bearer test-token"),
-            )]);
-            Ok(CacheableResource::New {
-                entity_tag: EntityTag::default(),
-                data: headers,
+        mock.expect_headers().times(0);
+        mock.expect_access_token().return_once(|| {
+            Ok(AccessToken {
+                token: "test-token".to_string(),
             })
         });
         let url = server.url("/allowedLocations").to_string();
@@ -901,14 +908,9 @@ pub(crate) mod tests {
         );
 
         let mut mock = MockCredentials::new();
-        mock.expect_headers().returning(|_extensions| {
-            let headers = HeaderMap::from_iter([(
-                AUTHORIZATION,
-                HeaderValue::from_static("Bearer test-token"),
-            )]);
-            Ok(CacheableResource::New {
-                entity_tag: EntityTag::default(),
-                data: headers,
+        mock.expect_access_token().returning(|| {
+            Ok(AccessToken {
+                token: "test-token".to_string(),
             })
         });
 
@@ -926,16 +928,26 @@ pub(crate) mod tests {
     #[parallel]
     async fn test_fetch_access_boundary_token_error() {
         let mut mock = MockCredentials::new();
-        mock.expect_headers().returning(|_extensions| {
+        mock.expect_access_token().times(1).return_once(|| {
             Err(CredentialsError::from_msg(
                 false,
                 "invalid creds".to_string(),
             ))
         });
+        let client = AccessBoundaryClient::new(Arc::new(mock), "http://localhost".to_string());
+        assert!(!client.fetch().await.unwrap_err().is_transient());
 
+        // Invalid header characters in token are non-retryable and never leak the token.
+        let mut mock = MockCredentials::new();
+        mock.expect_access_token().times(1).return_once(|| {
+            Ok(AccessToken {
+                token: "secret\ninvalid".to_string(),
+            })
+        });
         let client = AccessBoundaryClient::new(Arc::new(mock), "http://localhost".to_string());
         let err = client.fetch().await.unwrap_err();
         assert!(!err.is_transient(), "{err:?}");
+        assert!(!format!("{err} {err:?}").contains("secret"));
     }
 
     #[tokio::test]
@@ -1268,14 +1280,12 @@ pub(crate) mod tests {
         );
 
         let mut mock = MockCredentials::new();
-        mock.expect_headers().returning(|_extensions| {
-            let headers = HeaderMap::from_iter([(
-                AUTHORIZATION,
-                HeaderValue::from_static("Bearer test-token"),
-            )]);
-            Ok(CacheableResource::New {
-                entity_tag: EntityTag::default(),
-                data: headers,
+        mock.expect_access_token()
+            .times(1)
+            .return_once(|| Err(CredentialsError::from_msg(true, "transient token error")));
+        mock.expect_access_token().returning(|| {
+            Ok(AccessToken {
+                token: "test-token".to_string(),
             })
         });
 
@@ -1493,15 +1503,10 @@ pub(crate) mod tests {
         let weak_sentinel = Arc::downgrade(&sentinel);
 
         let mut mock = MockCredentials::new();
-        mock.expect_headers().returning(move |_extensions| {
+        mock.expect_access_token().returning(move || {
             let _keep_alive = &sentinel;
-            let headers = HeaderMap::from_iter([(
-                AUTHORIZATION,
-                HeaderValue::from_static("Bearer test-token"),
-            )]);
-            Ok(CacheableResource::New {
-                entity_tag: EntityTag::default(),
-                data: headers,
+            Ok(AccessToken {
+                token: "test-token".to_string(),
             })
         });
         mock.expect_universe_domain()
