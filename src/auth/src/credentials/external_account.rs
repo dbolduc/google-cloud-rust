@@ -866,6 +866,7 @@ pub struct ProgrammaticBuilder {
     target_principal: Option<String>,
     config: ExternalAccountConfigBuilder,
     retry_builder: RetryTokenProviderBuilder,
+    iam_endpoint_override: Option<String>,
 }
 
 impl ProgrammaticBuilder {
@@ -912,6 +913,7 @@ impl ProgrammaticBuilder {
             target_principal: None,
             config,
             retry_builder: RetryTokenProviderBuilder::default(),
+            iam_endpoint_override: None,
         }
     }
 
@@ -1435,6 +1437,12 @@ impl ProgrammaticBuilder {
         self
     }
 
+    #[cfg(all(test, google_cloud_unstable_trust_boundaries))]
+    fn maybe_iam_endpoint_override(mut self, iam_endpoint_override: Option<String>) -> Self {
+        self.iam_endpoint_override = iam_endpoint_override;
+        self
+    }
+
     /// Returns a [Credentials] instance with the configured settings.
     ///
     /// # Errors
@@ -1442,11 +1450,20 @@ impl ProgrammaticBuilder {
     /// Returns a [BuilderError] if any of the required fields (such as
     /// `audience` or `subject_token_type`) have not been set.
     pub fn build(self) -> BuildResult<Credentials> {
+        Ok(self.build_credentials()?.into())
+    }
+
+    fn build_credentials(
+        self,
+    ) -> BuildResult<CredentialsWithAccessBoundary<ExternalAccountCredentials<TokenCache>>> {
+        let iam_endpoint_override = self.iam_endpoint_override.clone();
         let (config, quota_project_id, retry_builder) = self.build_components()?;
+        let access_boundary_url = config.access_boundary_url(iam_endpoint_override.as_deref());
         let creds = config.make_credentials(quota_project_id, retry_builder);
-        Ok(Credentials {
-            inner: Arc::new(creds),
-        })
+        match access_boundary_url {
+            Some(url) => Ok(CredentialsWithAccessBoundary::new(creds, url)),
+            None => Ok(CredentialsWithAccessBoundary::new_no_op(creds)),
+        }
     }
 
     /// Consumes the builder and returns its configured components.
@@ -1462,6 +1479,7 @@ impl ProgrammaticBuilder {
             target_principal,
             config,
             retry_builder,
+            iam_endpoint_override,
         } = self;
 
         let mut config_builder = config;
@@ -1478,13 +1496,20 @@ impl ProgrammaticBuilder {
             config_builder = config_builder.with_token_url(token_url);
         }
         if let Some(target_principal) = target_principal {
-            let universe_domain = config_builder
-                .universe_domain
-                .as_deref()
-                .unwrap_or(DEFAULT_UNIVERSE_DOMAIN);
-            let url = format!(
-                "https://iamcredentials.{universe_domain}/v1/projects/-/serviceAccounts/{target_principal}:generateAccessToken"
-            );
+            let url = match iam_endpoint_override.as_deref() {
+                Some(endpoint) => format!(
+                    "{endpoint}/v1/projects/-/serviceAccounts/{target_principal}:generateAccessToken"
+                ),
+                None => {
+                    let universe_domain = config_builder
+                        .universe_domain
+                        .as_deref()
+                        .unwrap_or(DEFAULT_UNIVERSE_DOMAIN);
+                    format!(
+                        "https://iamcredentials.{universe_domain}/v1/projects/-/serviceAccounts/{target_principal}:generateAccessToken"
+                    )
+                }
+            };
             config_builder = config_builder.with_service_account_impersonation_url(url);
         }
         let final_config = config_builder.build()?;
@@ -2192,8 +2217,8 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn create_programmatic_builder_with_quota_project_id() {
+    #[test]
+    fn create_programmatic_builder_with_quota_project_id() {
         let provider = Arc::new(TestSubjectTokenProvider);
         let builder = ProgrammaticBuilder::new(provider)
             .with_audience("test-audience")
@@ -2641,6 +2666,101 @@ mod tests {
         assert_eq!(token.as_deref(), Some(expected_token));
         assert_eq!(access_boundary.as_deref(), Some("0x1234"));
 
+        Ok(())
+    }
+
+    #[test_case(
+        None,
+        "/v1/projects/12345/locations/global/workloadIdentityPools/my-pool/allowedLocations";
+        "direct_pool"
+    )]
+    #[test_case(
+        Some("target@test.iam.gserviceaccount.com"),
+        "/v1/projects/-/serviceAccounts/target@test.iam.gserviceaccount.com/allowedLocations";
+        "with_target_principal"
+    )]
+    #[tokio::test]
+    #[cfg(google_cloud_unstable_trust_boundaries)]
+    async fn e2e_programmatic_access_boundary(
+        target_principal: Option<&str>,
+        iam_path: &str,
+    ) -> anyhow::Result<()> {
+        use crate::credentials::tests::get_access_boundary_from_headers;
+
+        let server = Server::run();
+        server.expect(
+            Expectation::matching(request::method_path("POST", "/token")).respond_with(
+                json_encoded(json!({
+                    "access_token": "sts-token",
+                    "issued_token_type": "urn:ietf:params:oauth:token-type:access_token",
+                    "token_type": "Bearer",
+                    "expires_in": 3600,
+                })),
+            ),
+        );
+
+        let expected_token = if let Some(email) = target_principal {
+            let expire_time = (OffsetDateTime::now_utc() + time::Duration::hours(1))
+                .format(&time::format_description::well_known::Rfc3339)?;
+            server.expect(
+                Expectation::matching(all_of![
+                    request::method_path(
+                        "POST",
+                        format!("/v1/projects/-/serviceAccounts/{email}:generateAccessToken")
+                    ),
+                    request::headers(contains(("authorization", "Bearer sts-token"))),
+                ])
+                .respond_with(json_encoded(json!({
+                    "accessToken": "impersonated-sa-token",
+                    "expireTime": expire_time,
+                }))),
+            );
+            "impersonated-sa-token"
+        } else {
+            "sts-token"
+        };
+
+        server.expect(
+            Expectation::matching(all_of![
+                request::method_path("GET", iam_path.to_string()),
+                request::headers(contains((
+                    "authorization",
+                    format!("Bearer {expected_token}")
+                ))),
+            ])
+            .respond_with(json_encoded(json!({
+                "locations": ["us-central1"],
+                "encodedLocations": "0x5678",
+            }))),
+        );
+
+        let iam_endpoint = server
+            .url("/")
+            .to_string()
+            .trim_end_matches('/')
+            .to_string();
+
+        let mut builder = ProgrammaticBuilder::new(Arc::new(TestSubjectTokenProvider))
+            .with_audience("//iam.googleapis.com/projects/12345/locations/global/workloadIdentityPools/my-pool/providers/my-provider")
+            .with_subject_token_type("urn:ietf:params:oauth:token-type:jwt")
+            .with_token_url(server.url("/token").to_string())
+            .maybe_iam_endpoint_override(Some(iam_endpoint));
+        if let Some(email) = target_principal {
+            builder = builder.with_target_principal(email);
+        }
+
+        let creds = builder.build_credentials()?;
+        creds.wait_for_boundary().await;
+
+        let headers = creds.headers(Extensions::new()).await?;
+        assert_eq!(
+            get_token_from_headers(headers.clone()).as_deref(),
+            Some(expected_token)
+        );
+        assert_eq!(
+            get_access_boundary_from_headers(headers).as_deref(),
+            Some("0x5678")
+        );
         Ok(())
     }
 
