@@ -428,9 +428,9 @@ impl CredentialsProvider for GdchServiceAccountCredentials {
             .build()
     }
 
-    async fn universe_domain(&self) -> Option<String> {
+    async fn try_universe_domain(&self) -> Result<Option<String>> {
         // GDCH keys have no universe field; return the default universe domain (`googleapis.com`).
-        Some(DEFAULT_UNIVERSE_DOMAIN.to_string())
+        Ok(Some(DEFAULT_UNIVERSE_DOMAIN.to_string()))
     }
 }
 
@@ -783,6 +783,10 @@ mod tests {
     #[allow(deprecated)]
     async fn universe_domain() -> TestResult {
         let creds = Builder::new("test-audience", get_mock_key_json()).build()?;
+        assert_eq!(
+            creds.try_universe_domain().await?.as_deref(),
+            Some(DEFAULT_UNIVERSE_DOMAIN)
+        );
         assert_eq!(
             creds.universe_domain().await.as_deref(),
             Some(DEFAULT_UNIVERSE_DOMAIN)

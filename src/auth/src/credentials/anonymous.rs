@@ -60,9 +60,9 @@ impl CredentialsProvider for AnonymousCredentials {
         }
     }
 
-    async fn universe_domain(&self) -> Option<String> {
+    async fn try_universe_domain(&self) -> Result<Option<String>> {
         // No universe domain config; return the default universe domain (`googleapis.com`).
-        Some(DEFAULT_UNIVERSE_DOMAIN.to_string())
+        Ok(Some(DEFAULT_UNIVERSE_DOMAIN.to_string()))
     }
 }
 
@@ -96,6 +96,10 @@ mod tests {
     #[allow(deprecated)]
     async fn universe_domain() {
         let creds = Builder::new().build();
+        assert_eq!(
+            creds.try_universe_domain().await.unwrap().as_deref(),
+            Some(DEFAULT_UNIVERSE_DOMAIN)
+        );
         assert_eq!(
             creds.universe_domain().await.as_deref(),
             Some(DEFAULT_UNIVERSE_DOMAIN)

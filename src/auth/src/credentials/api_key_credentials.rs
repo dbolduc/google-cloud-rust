@@ -119,9 +119,9 @@ where
         AuthHeadersBuilder::for_api_key(&cached_token).build()
     }
 
-    async fn universe_domain(&self) -> Option<String> {
+    async fn try_universe_domain(&self) -> Result<Option<String>> {
         // API keys have no universe config; return the default universe domain (`googleapis.com`).
-        Some(DEFAULT_UNIVERSE_DOMAIN.to_string())
+        Ok(Some(DEFAULT_UNIVERSE_DOMAIN.to_string()))
     }
 }
 
@@ -209,6 +209,10 @@ mod tests {
     #[parallel]
     async fn universe_domain() {
         let creds = Builder::new("test-api-key").build();
+        assert_eq!(
+            creds.try_universe_domain().await.unwrap().as_deref(),
+            Some(DEFAULT_UNIVERSE_DOMAIN)
+        );
         assert_eq!(
             creds.universe_domain().await.as_deref(),
             Some(DEFAULT_UNIVERSE_DOMAIN)

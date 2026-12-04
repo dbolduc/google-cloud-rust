@@ -1496,8 +1496,12 @@ where
             .build()
     }
 
-    async fn universe_domain(&self) -> Option<String> {
-        self.universe_domain.clone()
+    async fn try_universe_domain(&self) -> Result<Option<String>> {
+        Ok(Some(
+            self.universe_domain
+                .clone()
+                .unwrap_or_else(|| DEFAULT_UNIVERSE_DOMAIN.to_string()),
+        ))
     }
 }
 
@@ -1607,9 +1611,40 @@ mod tests {
 
         let creds = Builder::new(contents).build().unwrap();
 
+        assert_eq!(
+            creds.try_universe_domain().await.unwrap().as_deref(),
+            Some("my-custom-universe.com")
+        );
         #[allow(deprecated)]
         let ud = creds.universe_domain().await;
         assert_eq!(ud, Some("my-custom-universe.com".to_string()));
+    }
+
+    #[tokio::test]
+    async fn create_external_account_default_universe_domain() {
+        let contents = json!({
+            "type": "external_account",
+            "audience": "audience",
+            "subject_token_type": "urn:ietf:params:oauth:token-type:jwt",
+            "token_url": "https://sts.googleapis.com/v1beta/token",
+            "credential_source": {
+                "url": "https://example.com/token",
+                "format": {
+                  "type": "json",
+                  "subject_token_field_name": "access_token"
+                }
+            },
+        });
+
+        let creds = Builder::new(contents).build().unwrap();
+
+        assert_eq!(
+            creds.try_universe_domain().await.unwrap().as_deref(),
+            Some(DEFAULT_UNIVERSE_DOMAIN)
+        );
+        #[allow(deprecated)]
+        let ud = creds.universe_domain().await;
+        assert_eq!(ud.as_deref(), Some(DEFAULT_UNIVERSE_DOMAIN));
     }
 
     #[tokio::test]

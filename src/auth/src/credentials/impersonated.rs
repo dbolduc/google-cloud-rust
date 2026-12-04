@@ -901,14 +901,6 @@ where
             .build()
     }
 
-    async fn universe_domain(&self) -> Option<String> {
-        if let Some(universe_domain) = &self.universe_domain_override {
-            return Some(universe_domain.clone());
-        }
-        #[allow(deprecated)]
-        self.source_credentials.universe_domain().await
-    }
-
     async fn try_universe_domain(&self) -> Result<Option<String>> {
         if let Some(universe_domain) = &self.universe_domain_override {
             return Ok(Some(universe_domain.clone()));

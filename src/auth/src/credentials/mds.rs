@@ -425,10 +425,6 @@ where
             .build()
     }
 
-    async fn universe_domain(&self) -> Option<String> {
-        self.try_universe_domain().await.ok().flatten()
-    }
-
     async fn try_universe_domain(&self) -> Result<Option<String>> {
         if let Some(ud) = &self.universe_domain_override {
             return Ok(Some(ud.clone()));
@@ -1187,16 +1183,21 @@ mod tests {
         mock.expect_token()
             .returning(|| Err(crate::errors::non_retryable_from_str("fail")));
 
-        let creds = MDSCredentials {
-            quota_project_id: None,
-            universe_domain_override: None,
-            universe_domain: OnceCell::new(),
-            created_by_adc: false,
-            token_provider: TokenCache::new(mock),
-            mds_client: crate::mds::client::Client::new(Some(format!("http://{}", server.addr()))),
-            backoff_policy: Arc::new(get_mock_backoff_policy()),
-            retry_throttler: Arc::new(std::sync::Mutex::new(get_mock_retry_throttler())),
-            retry_policy: Arc::new(get_mock_auth_retry_policy(1)),
+        let creds = Credentials {
+            inner: Arc::new(MDSCredentials {
+                quota_project_id: None,
+                universe_domain_override: None,
+                universe_domain: OnceCell::new(),
+                created_by_adc: false,
+                token_provider: TokenCache::new(mock),
+                mds_client: crate::mds::client::Client::new(Some(format!(
+                    "http://{}",
+                    server.addr()
+                ))),
+                backoff_policy: Arc::new(get_mock_backoff_policy()),
+                retry_throttler: Arc::new(std::sync::Mutex::new(get_mock_retry_throttler())),
+                retry_policy: Arc::new(get_mock_auth_retry_policy(1)),
+            }),
         };
 
         let universe_domain = creds.try_universe_domain().await?;
@@ -1204,6 +1205,7 @@ mod tests {
             universe_domain.as_deref(),
             Some(crate::constants::DEFAULT_UNIVERSE_DOMAIN)
         );
+        #[allow(deprecated)]
         let universe_domain = creds.universe_domain().await;
         assert_eq!(
             universe_domain.as_deref(),
@@ -1249,7 +1251,7 @@ mod tests {
             retry_throttler: Arc::new(std::sync::Mutex::new(get_mock_retry_throttler())),
             retry_policy: Arc::new(get_mock_auth_retry_policy(1)),
         };
-        let universe_domain = creds.universe_domain().await;
+        let universe_domain = creds.try_universe_domain().await?;
         assert_eq!(universe_domain.as_deref(), Some("my-universe-domain.com"));
         Ok(())
     }
@@ -1284,7 +1286,7 @@ mod tests {
             retry_policy: Arc::new(get_mock_auth_retry_policy(3)),
         };
 
-        let universe_domain = creds.universe_domain().await;
+        let universe_domain = creds.try_universe_domain().await?;
         assert_eq!(universe_domain.as_deref(), Some("my-universe-domain.com"));
 
         Ok(())
@@ -1292,6 +1294,7 @@ mod tests {
 
     #[tokio::test]
     #[parallel]
+    #[allow(deprecated)]
     async fn get_universe_domain_caching() -> TestResult {
         let server = Server::run();
         server.expect(
@@ -1307,16 +1310,21 @@ mod tests {
         mock.expect_token()
             .returning(|| Err(crate::errors::non_retryable_from_str("fail")));
 
-        let creds = MDSCredentials {
-            quota_project_id: None,
-            universe_domain_override: None,
-            universe_domain: OnceCell::new(),
-            created_by_adc: false,
-            token_provider: TokenCache::new(mock),
-            mds_client: crate::mds::client::Client::new(Some(format!("http://{}", server.addr()))),
-            backoff_policy: Arc::new(get_mock_backoff_policy()),
-            retry_throttler: Arc::new(std::sync::Mutex::new(get_mock_retry_throttler())),
-            retry_policy: Arc::new(get_mock_auth_retry_policy(1)),
+        let creds = Credentials {
+            inner: Arc::new(MDSCredentials {
+                quota_project_id: None,
+                universe_domain_override: None,
+                universe_domain: OnceCell::new(),
+                created_by_adc: false,
+                token_provider: TokenCache::new(mock),
+                mds_client: crate::mds::client::Client::new(Some(format!(
+                    "http://{}",
+                    server.addr()
+                ))),
+                backoff_policy: Arc::new(get_mock_backoff_policy()),
+                retry_throttler: Arc::new(std::sync::Mutex::new(get_mock_retry_throttler())),
+                retry_policy: Arc::new(get_mock_auth_retry_policy(1)),
+            }),
         };
 
         let universe_domain = creds.universe_domain().await;
@@ -1357,13 +1365,13 @@ mod tests {
             retry_policy: Arc::new(get_mock_auth_retry_policy(1)),
         };
 
-        let universe_domain = creds.universe_domain().await;
+        let universe_domain = creds.try_universe_domain().await?;
         assert_eq!(
             universe_domain.as_deref(),
             Some(crate::constants::DEFAULT_UNIVERSE_DOMAIN)
         );
 
-        let universe_domain = creds.universe_domain().await;
+        let universe_domain = creds.try_universe_domain().await?;
         assert_eq!(
             universe_domain.as_deref(),
             Some(crate::constants::DEFAULT_UNIVERSE_DOMAIN)

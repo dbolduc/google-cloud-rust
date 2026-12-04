@@ -474,8 +474,12 @@ where
             .build()
     }
 
-    async fn universe_domain(&self) -> Option<String> {
-        self.universe_domain.clone()
+    async fn try_universe_domain(&self) -> Result<Option<String>> {
+        Ok(Some(
+            self.universe_domain
+                .clone()
+                .unwrap_or_else(|| DEFAULT_UNIVERSE_DOMAIN.to_string()),
+        ))
     }
 }
 
@@ -618,6 +622,10 @@ mod tests {
         let json = authorized_user_json("test-token-url".to_string());
         let creds = Builder::new(json.clone()).build()?;
         assert_eq!(
+            creds.try_universe_domain().await?.as_deref(),
+            Some(DEFAULT_UNIVERSE_DOMAIN)
+        );
+        assert_eq!(
             creds.universe_domain().await.as_deref(),
             Some(DEFAULT_UNIVERSE_DOMAIN)
         );
@@ -626,6 +634,10 @@ mod tests {
         json["universe_domain"] = "my-universe.com".into();
         let creds = Builder::new(json.clone()).build()?;
         assert_eq!(
+            creds.try_universe_domain().await?.as_deref(),
+            Some("my-universe.com")
+        );
+        assert_eq!(
             creds.universe_domain().await.as_deref(),
             Some("my-universe.com")
         );
@@ -633,6 +645,10 @@ mod tests {
         let creds = Builder::new(json)
             .with_universe_domain("my-override.com")
             .build()?;
+        assert_eq!(
+            creds.try_universe_domain().await?.as_deref(),
+            Some("my-override.com")
+        );
         assert_eq!(
             creds.universe_domain().await.as_deref(),
             Some("my-override.com")

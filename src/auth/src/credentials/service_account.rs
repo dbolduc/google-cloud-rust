@@ -73,7 +73,7 @@ pub(crate) mod jws;
 
 use crate::access_boundary::CredentialsWithAccessBoundary;
 use crate::build_errors::Error as BuilderError;
-use crate::constants::DEFAULT_SCOPE;
+use crate::constants::{DEFAULT_SCOPE, DEFAULT_UNIVERSE_DOMAIN};
 use crate::credentials::dynamic::{AccessTokenCredentialsProvider, CredentialsProvider};
 use crate::credentials::{AccessToken, AccessTokenCredentials, CacheableResource, Credentials};
 use crate::errors::{self};
@@ -622,8 +622,12 @@ where
             .build()
     }
 
-    async fn universe_domain(&self) -> Option<String> {
-        self.universe_domain.clone()
+    async fn try_universe_domain(&self) -> Result<Option<String>> {
+        Ok(Some(
+            self.universe_domain
+                .clone()
+                .unwrap_or_else(|| DEFAULT_UNIVERSE_DOMAIN.to_string()),
+        ))
     }
 }
 
@@ -908,11 +912,12 @@ mod tests {
 
         let credentials = Builder::new(json_value).build()?;
 
-        let universe_domain = credentials.universe_domain().await;
         assert_eq!(
-            universe_domain.as_deref(),
-            Some(crate::constants::DEFAULT_UNIVERSE_DOMAIN)
+            credentials.try_universe_domain().await?.as_deref(),
+            Some(DEFAULT_UNIVERSE_DOMAIN)
         );
+        let universe_domain = credentials.universe_domain().await;
+        assert_eq!(universe_domain.as_deref(), Some(DEFAULT_UNIVERSE_DOMAIN));
 
         // SA key with universe_domain
         let json_value = json!({
@@ -925,6 +930,10 @@ mod tests {
 
         let credentials = Builder::new(json_value.clone()).build()?;
 
+        assert_eq!(
+            credentials.try_universe_domain().await?.as_deref(),
+            Some("some-universe-domain.com")
+        );
         let universe_domain = credentials.universe_domain().await;
         assert_eq!(universe_domain.as_deref(), Some("some-universe-domain.com"));
 
@@ -932,6 +941,10 @@ mod tests {
             .with_universe_domain("other-universe-domain.com")
             .build()?;
 
+        assert_eq!(
+            credentials.try_universe_domain().await?.as_deref(),
+            Some("other-universe-domain.com")
+        );
         let universe_domain = credentials.universe_domain().await;
         assert_eq!(
             universe_domain.as_deref(),
