@@ -24,7 +24,7 @@ use crate::{Result, errors};
 use google_cloud_gax::Result as GaxResult;
 use google_cloud_gax::backoff_policy::BackoffPolicy;
 use google_cloud_gax::error::Error as GaxError;
-use google_cloud_gax::exponential_backoff::ExponentialBackoff;
+use google_cloud_gax::exponential_backoff::{ExponentialBackoff, ExponentialBackoffBuilder};
 use google_cloud_gax::retry_loop_internal::retry_loop;
 use google_cloud_gax::retry_policy::{RetryPolicy, RetryPolicyExt};
 use google_cloud_gax::retry_result::RetryResult;
@@ -46,8 +46,10 @@ const NO_OP_ENCODED_LOCATIONS: &str = "0x0";
 const DEFAULT_TTL: Duration = Duration::from_secs(6 * 60 * 60);
 // Proactive soft-refresh window: 1 hour before hard expiry (refresh at expireTime - 1h)
 const REFRESH_SLACK: Duration = Duration::from_secs(60 * 60);
-// Period to wait after an error: 15 minutes
-const COOLDOWN_INTERVAL: Duration = Duration::from_secs(15 * 60);
+// Initial cooldown period after a failed lookup: 15 minutes
+const INITIAL_COOLDOWN: Duration = Duration::from_secs(15 * 60);
+// Maximum cooldown period after consecutive failed lookups: 6 hours
+const MAX_COOLDOWN: Duration = Duration::from_secs(6 * 60 * 60);
 // Total retry budget for a single lookup, including credential token fetch: 60 seconds
 const FETCH_TIMEOUT: Duration = Duration::from_secs(60);
 // Per-attempt timeout cap within the 60-second budget so stalled attempts can retry
@@ -117,7 +119,8 @@ impl AccessBoundary {
         T: AccessBoundaryProvider + 'static,
     {
         let (tx_header, rx_header) = watch::channel((None, EntityTag::new()));
-        let handle = tokio::spawn(refresh_task(provider, tx_header)).abort_handle();
+        let handle = tokio::spawn(refresh_task(provider, tx_header, CooldownPolicy::default()))
+            .abort_handle();
         Self {
             rx_header,
             expired_tag: EntityTag::new(),
@@ -482,16 +485,15 @@ where
             return Ok(None);
         }
 
-        if self.url.get().is_none() {
+        let url = if let Some(url) = self.url.get() {
+            url.clone()
+        } else {
             let email = self.mds_client.email().send().await?;
-
-            // Ignore error if we can't set the client email.
-            // Might be due to multiple tasks trying to set value
             let url = service_account_lookup_url(&email, self.iam_endpoint_override.as_deref());
-            let _ = self.url.set(url);
-        }
+            let _ = self.url.set(url.clone());
+            url
+        };
 
-        let url = self.url.get().unwrap().to_string();
         let client = AccessBoundaryClient::new(credentials, url);
         client.fetch().await
     }
@@ -709,23 +711,65 @@ fn map_reqwest_error(err: reqwest::Error) -> GaxError {
     }
 }
 
-async fn refresh_task<T>(provider: T, tx_header: watch::Sender<(Option<BoundaryValue>, EntityTag)>)
-where
+/// Exponential cooldown (`15m -> 30m -> 60m -> 2h -> 4h -> 6h` cap) with equal jitter.
+#[derive(Debug)]
+struct CooldownPolicy {
+    jitter: Arc<dyn BackoffPolicy>,
+}
+
+impl Default for CooldownPolicy {
+    fn default() -> Self {
+        let jitter = ExponentialBackoffBuilder::new()
+            .with_initial_delay(INITIAL_COOLDOWN / 2)
+            .with_maximum_delay(MAX_COOLDOWN / 2)
+            .with_scaling(2.0)
+            .clamp();
+        Self {
+            jitter: Arc::new(jitter),
+        }
+    }
+}
+
+impl CooldownPolicy {
+    fn next_delay(&self, consecutive_failures: u32) -> Duration {
+        let shift = consecutive_failures.saturating_sub(1).min(31);
+        let base = INITIAL_COOLDOWN
+            .saturating_mul(1u32 << shift)
+            .min(MAX_COOLDOWN);
+        let half = base / 2;
+        let state = RetryState::new(true).set_attempt_count(consecutive_failures);
+        half + self.jitter.on_failure(&state).min(half)
+    }
+}
+
+async fn refresh_task<T>(
+    provider: T,
+    tx_header: watch::Sender<(Option<BoundaryValue>, EntityTag)>,
+    cooldown: CooldownPolicy,
+) where
     T: AccessBoundaryProvider,
 {
+    let mut consecutive_failures: u32 = 0;
     loop {
-        if tx_header.receiver_count() == 0 {
+        if tx_header.is_closed() {
             return;
         }
         match provider.fetch_access_boundary().await {
             Ok(val) => {
+                consecutive_failures = 0;
                 let boundary = BoundaryValue::new(val);
                 let next_refresh = boundary.soft_refresh_at();
-                let _ = tx_header.send((Some(boundary), EntityTag::new()));
+                if tx_header.send((Some(boundary), EntityTag::new())).is_err() {
+                    return;
+                }
                 sleep_until(next_refresh).await;
             }
             Err(_e) => {
-                sleep(COOLDOWN_INTERVAL).await;
+                if tx_header.is_closed() {
+                    return;
+                }
+                consecutive_failures = consecutive_failures.saturating_add(1);
+                sleep(cooldown.next_delay(consecutive_failures)).await;
             }
         }
     }
@@ -1129,50 +1173,129 @@ pub(crate) mod tests {
         assert!(val.is_none(), "{val:?}");
     }
 
+    #[test]
+    #[parallel]
+    fn cooldown_policy_progression_and_jitter() {
+        #[derive(Debug)]
+        struct MaxJitter;
+        impl BackoffPolicy for MaxJitter {
+            fn on_failure(&self, _: &RetryState) -> std::time::Duration {
+                std::time::Duration::MAX
+            }
+        }
+        let max_policy = CooldownPolicy {
+            jitter: Arc::new(MaxJitter),
+        };
+        let expected = [
+            Duration::from_secs(15 * 60),
+            Duration::from_secs(30 * 60),
+            Duration::from_secs(60 * 60),
+            Duration::from_secs(2 * 60 * 60),
+            Duration::from_secs(4 * 60 * 60),
+            Duration::from_secs(6 * 60 * 60),
+            Duration::from_secs(6 * 60 * 60),
+        ];
+        for (i, want) in expected.iter().enumerate() {
+            assert_eq!(max_policy.next_delay((i + 1) as u32), *want);
+        }
+        assert_eq!(max_policy.next_delay(u32::MAX), MAX_COOLDOWN);
+
+        let default_policy = CooldownPolicy::default();
+        for (i, base) in expected.iter().enumerate() {
+            let min = *base / 2;
+            let samples: Vec<_> = (0..32)
+                .map(|_| default_policy.next_delay((i + 1) as u32))
+                .collect();
+            assert!(samples.iter().all(|&d| d >= min && d <= *base));
+            assert!(samples.iter().any(|&d| d != samples[0]));
+        }
+    }
+
     #[tokio::test(start_paused = true)]
     #[parallel]
     async fn test_refresh_task_backoff() {
+        #[derive(Debug)]
+        struct MaxJitter;
+        impl BackoffPolicy for MaxJitter {
+            fn on_failure(&self, _: &RetryState) -> std::time::Duration {
+                std::time::Duration::MAX
+            }
+        }
+
+        let timestamps = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut seq = mockall::Sequence::new();
         let mut mock_provider = MockAccessBoundaryProvider::new();
+
+        let ts = timestamps.clone();
         mock_provider
             .expect_fetch_access_boundary()
-            .times(2)
-            .returning(|| Err(CredentialsError::from_msg(false, "test error")));
-
+            .times(7)
+            .in_sequence(&mut seq)
+            .returning(move || {
+                ts.lock().unwrap().push(Instant::now());
+                Err(CredentialsError::from_msg(false, "test error"))
+            });
+        let ts = timestamps.clone();
         mock_provider
             .expect_fetch_access_boundary()
             .times(1)
-            .return_once(|| Ok(Some("0x123".to_string())));
+            .in_sequence(&mut seq)
+            .returning(move || {
+                ts.lock().unwrap().push(Instant::now());
+                Ok(Some("0x123".to_string()))
+            });
+        let ts = timestamps.clone();
+        mock_provider
+            .expect_fetch_access_boundary()
+            .times(1)
+            .in_sequence(&mut seq)
+            .returning(move || {
+                ts.lock().unwrap().push(Instant::now());
+                Err(CredentialsError::from_msg(false, "soft refresh error"))
+            });
+        let ts = timestamps.clone();
+        mock_provider
+            .expect_fetch_access_boundary()
+            .times(1)
+            .in_sequence(&mut seq)
+            .returning(move || {
+                ts.lock().unwrap().push(Instant::now());
+                Ok(Some("0x456".to_string()))
+            });
 
         let (tx, rx) = watch::channel((None, EntityTag::new()));
-
-        tokio::spawn(async move {
-            refresh_task(mock_provider, tx).await;
-        });
-
-        // allow task to start and fail the first request
-        tokio::time::advance(Duration::from_secs(2)).await;
+        let policy = CooldownPolicy {
+            jitter: Arc::new(MaxJitter),
+        };
+        tokio::spawn(refresh_task(mock_provider, tx, policy));
         tokio::task::yield_now().await;
+        assert!(rx.borrow().0.is_none());
 
-        let (val, _) = rx.borrow().clone();
-        assert!(val.is_none(), "should be None on startup/error: {val:?}");
+        let expected = [
+            Duration::from_secs(15 * 60),
+            Duration::from_secs(30 * 60),
+            Duration::from_secs(60 * 60),
+            Duration::from_secs(2 * 60 * 60),
+            Duration::from_secs(4 * 60 * 60),
+            Duration::from_secs(6 * 60 * 60),
+            Duration::from_secs(6 * 60 * 60),
+            DEFAULT_TTL - REFRESH_SLACK,
+            INITIAL_COOLDOWN,
+        ];
+        for step in expected {
+            tokio::time::advance(step).await;
+            tokio::task::yield_now().await;
+        }
 
-        // advance 15 minutes, next call fails
-        tokio::time::advance(COOLDOWN_INTERVAL).await;
-        tokio::task::yield_now().await;
-
-        let (val, _) = rx.borrow().clone();
-        assert!(
-            val.is_none(),
-            "should still be None after second error: {val:?}"
-        );
-
-        // advance 15 minutes, third call succeeds
-        tokio::time::advance(COOLDOWN_INTERVAL).await;
-        tokio::task::yield_now().await;
-
-        let (val, _) = rx.borrow().clone();
-        let val = val.as_ref().and_then(|v| v.value.as_deref());
-        assert_eq!(val, Some("0x123"), "{val:?}");
+        let val = rx.borrow().0.as_ref().and_then(|v| v.value.clone());
+        assert_eq!(val.as_deref(), Some("0x456"));
+        let deltas: Vec<_> = timestamps
+            .lock()
+            .unwrap()
+            .windows(2)
+            .map(|w| w[1].duration_since(w[0]))
+            .collect();
+        assert_eq!(deltas, expected);
     }
 
     #[tokio::test(start_paused = true)]
