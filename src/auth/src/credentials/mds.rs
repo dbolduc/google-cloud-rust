@@ -978,7 +978,7 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     #[parallel]
     async fn token_provider_full() -> TestResult {
         let server = Server::run();
@@ -996,26 +996,25 @@ mod tests {
             .respond_with(mds_json(response)),
         );
 
+        let before = Instant::now();
         let token = Builder::default()
             .with_endpoint(format!("http://{}", server.addr()))
             .with_scopes(scopes)
             .build_token_provider()
             .token()
             .await?;
+        let after = Instant::now();
 
-        let now = tokio::time::Instant::now();
         assert_eq!(token.token, "test-access-token");
         assert_eq!(token.token_type, "test-token-type");
-        assert!(
-            token
-                .expires_at
-                .is_some_and(|d| d >= now + Duration::from_secs(3600))
-        );
+        assert!(token.expires_at.is_some_and(|d| {
+            d >= before + Duration::from_secs(3600) && d <= after + Duration::from_secs(3600)
+        }));
 
         Ok(())
     }
 
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     #[parallel]
     async fn token_provider_full_no_scopes() -> TestResult {
         let server = Server::run();
@@ -1029,20 +1028,19 @@ mod tests {
                 .respond_with(mds_json(response)),
         );
 
+        let before = Instant::now();
         let token = Builder::default()
             .with_endpoint(format!("http://{}", server.addr()))
             .build_token_provider()
             .token()
             .await?;
+        let after = Instant::now();
 
-        let now = Instant::now();
         assert_eq!(token.token, "test-access-token");
         assert_eq!(token.token_type, "test-token-type");
-        assert!(
-            token
-                .expires_at
-                .is_some_and(|d| d == now + Duration::from_secs(3600))
-        );
+        assert!(token.expires_at.is_some_and(|d| {
+            d >= before + Duration::from_secs(3600) && d <= after + Duration::from_secs(3600)
+        }));
 
         Ok(())
     }
