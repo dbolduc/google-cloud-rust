@@ -19,17 +19,32 @@
 //! subject tokens, signed assertions) across origins or downgrade HTTPS
 //! requests to plaintext HTTP.
 
-use reqwest::{Client, redirect::Policy};
+use reqwest::{Client, ClientBuilder, redirect::Policy};
+use std::time::Duration;
+
+const MDS_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+const MDS_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Returns a [`ClientBuilder`] for link-local metadata servers (such as GCE MDS
+/// and AWS IMDS).
+///
+/// Configured to bypass environment proxies (so link-local metadata traffic is
+/// never routed through `HTTP_PROXY`/`ALL_PROXY`) and disable HTTP redirects.
+pub(crate) fn mds_client_builder() -> ClientBuilder {
+    Client::builder().redirect(Policy::none()).no_proxy()
+}
 
 /// Builds a [`Client`] for link-local metadata servers (such as GCE MDS and
 /// AWS IMDS).
 ///
 /// Configured to bypass environment proxies (so link-local metadata traffic is
-/// never routed through `HTTP_PROXY`/`ALL_PROXY`) and disable HTTP redirects.
+/// never routed through `HTTP_PROXY`/`ALL_PROXY`), disable HTTP redirects, and
+/// bound connect/request durations so stalled metadata endpoints do not hang
+/// indefinitely.
 pub(crate) fn mds_client() -> std::result::Result<Client, reqwest::Error> {
-    Client::builder()
-        .redirect(Policy::none())
-        .no_proxy()
+    mds_client_builder()
+        .connect_timeout(MDS_CONNECT_TIMEOUT)
+        .timeout(MDS_REQUEST_TIMEOUT)
         .build()
 }
 
