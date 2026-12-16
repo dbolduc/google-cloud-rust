@@ -143,8 +143,8 @@ where
 
 /// A cache designed to track cache validity for composite resources.
 /// It maps a dynamically requested "outer" `EntityTag` to the "inner" `EntityTag`
-/// provided by the underlying credentials layer, alongside a value that represents
-/// the current properties injected by the composite layer. This is not generic
+/// provided by the underlying credentials layer, alongside the `EntityTag` of
+/// the properties injected by the composite layer. This is not generic
 /// and is instead tailored to the access boundary use case, but later can be
 /// reused.
 #[derive(Debug)]
@@ -154,77 +154,40 @@ struct EntityTagCache {
 
     /// The `EntityTag` representing the state of the underlying inner credentials provider.
     creds_tag: Option<EntityTag>,
-    /// The cached headers from the underlying provider.
-    creds_data: Option<HeaderMap>,
     /// The `EntityTag` representing the state of the access boundary provider.
     boundary_tag: Option<EntityTag>,
-    /// The injected state (in this case the current access boundary) tied to this cache entry.
-    boundary_data: Option<Option<HeaderValue>>,
 }
 
 impl EntityTagCache {
     fn new() -> Self {
         Self {
             tag: None,
-            creds_data: None,
             creds_tag: None,
             boundary_tag: None,
-            boundary_data: None,
         }
     }
 
-    fn update_credentials(
-        &mut self,
-        tag: EntityTag,
-        data: HeaderMap,
-    ) -> CacheableResource<HeaderMap> {
-        self.creds_tag = Some(tag);
-        self.creds_data = Some(data);
-        self.update_resource()
+    /// Returns the inner credentials tag to revalidate, if `tag` is current for `boundary_tag`.
+    fn matching_creds_tag(&self, tag: &EntityTag, boundary_tag: &EntityTag) -> Option<EntityTag> {
+        if self.tag.as_ref() == Some(tag) && self.boundary_tag.as_ref() == Some(boundary_tag) {
+            return self.creds_tag.clone();
+        }
+        None
     }
 
-    fn update_boundary(
-        &mut self,
-        tag: EntityTag,
-        data: Option<HeaderValue>,
-    ) -> CacheableResource<HeaderMap> {
-        self.boundary_tag = Some(tag);
-        self.boundary_data = Some(data);
-        self.update_resource()
-    }
-
-    fn update_both(
-        &mut self,
-        creds_tag: EntityTag,
-        creds_data: HeaderMap,
-        boundary_tag: EntityTag,
-        boundary_data: Option<HeaderValue>,
-    ) -> CacheableResource<HeaderMap> {
+    /// Returns the composite tag for this pair, rotating it only if either side changed.
+    fn composite_tag(&mut self, creds_tag: EntityTag, boundary_tag: EntityTag) -> EntityTag {
+        if let Some(tag) = &self.tag
+            && self.creds_tag.as_ref() == Some(&creds_tag)
+            && self.boundary_tag.as_ref() == Some(&boundary_tag)
+        {
+            return tag.clone();
+        }
+        let tag = EntityTag::new();
+        self.tag = Some(tag.clone());
         self.creds_tag = Some(creds_tag);
-        self.creds_data = Some(creds_data);
         self.boundary_tag = Some(boundary_tag);
-        self.boundary_data = Some(boundary_data);
-        self.update_resource()
-    }
-
-    fn update_resource(&mut self) -> CacheableResource<HeaderMap> {
-        let new = EntityTag::new();
-        self.tag = Some(new.clone());
-        CacheableResource::New {
-            entity_tag: new,
-            data: self.combine(),
-        }
-    }
-
-    fn combine(&self) -> HeaderMap {
-        let mut headers = self
-            .creds_data
-            .clone()
-            .expect("credentials returned NotModified when no data was cached");
-        if let Some(Some(value)) = &self.boundary_data {
-            headers.insert(TRUST_BOUNDARY_HEADER, value.clone());
-        }
-        headers
+        tag
     }
 }
 
@@ -306,20 +269,6 @@ where
 
         self.credentials.headers(extensions).await
     }
-
-    fn query_boundary(
-        access_boundary: &AccessBoundary,
-        inner_tag: &Option<EntityTag>,
-    ) -> CacheableResource<Option<HeaderValue>> {
-        let (boundary_value, boundary_tag) = access_boundary.latest_header_value_and_entity_tag();
-        match inner_tag {
-            Some(tag) if tag.eq(&boundary_tag) => CacheableResource::NotModified,
-            _ => CacheableResource::New {
-                entity_tag: boundary_tag,
-                data: boundary_value,
-            },
-        }
-    }
 }
 
 /// Decorates Credentials and AccessTokenCredentials with access boundary information.
@@ -332,49 +281,32 @@ where
             return self.credentials.headers(extensions).await;
         };
 
-        let tag = extensions.get::<EntityTag>();
         let mut guard = self.cache.lock().await;
-
-        let creds_resource = self
-            .query_credentials(&guard.creds_tag, extensions.clone())
-            .await?;
-        let boundary_resource = Self::query_boundary(access_boundary, &guard.boundary_tag);
-
-        let new = match (tag, creds_resource, boundary_resource) {
-            (Some(tag), CacheableResource::NotModified, CacheableResource::NotModified)
-                if Some(tag) == guard.tag.as_ref() =>
-            {
-                return Ok(CacheableResource::NotModified);
+        let inner_tag = extensions.get::<EntityTag>().and_then(|caller| {
+            let (_, boundary_tag) = access_boundary.latest_header_value_and_entity_tag();
+            guard.matching_creds_tag(caller, &boundary_tag)
+        });
+        match self.query_credentials(&inner_tag, extensions).await? {
+            CacheableResource::NotModified if inner_tag.is_some() => {
+                Ok(CacheableResource::NotModified)
             }
-            (None | Some(_), CacheableResource::NotModified, CacheableResource::NotModified) => {
-                return Ok(CacheableResource::New {
-                    entity_tag: guard
-                        .tag
-                        .clone()
-                        .expect("both credentials and access boundary returned NotModified, we should have a entity tag"),
-                    data: guard.combine(),
-                });
+            CacheableResource::NotModified => Err(errors::non_retryable_from_str(
+                "credentials returned NotModified when no entity tag was sent",
+            )),
+            CacheableResource::New {
+                entity_tag: creds_tag,
+                data: mut headers,
+            } => {
+                let (value, boundary_tag) = access_boundary.latest_header_value_and_entity_tag();
+                if let Some(value) = value {
+                    headers.insert(TRUST_BOUNDARY_HEADER, value);
+                }
+                Ok(CacheableResource::New {
+                    entity_tag: guard.composite_tag(creds_tag, boundary_tag),
+                    data: headers,
+                })
             }
-            (_, CacheableResource::New { entity_tag, data }, CacheableResource::NotModified) => {
-                guard.update_credentials(entity_tag, data)
-            }
-            (_, CacheableResource::NotModified, CacheableResource::New { entity_tag, data }) => {
-                guard.update_boundary(entity_tag, data)
-            }
-            (
-                _,
-                CacheableResource::New {
-                    entity_tag: creds_tag,
-                    data: creds_data,
-                },
-                CacheableResource::New {
-                    entity_tag: boundary_tag,
-                    data: boundary_data,
-                },
-            ) => guard.update_both(creds_tag, creds_data, boundary_tag, boundary_data),
-        };
-
-        Ok(new)
+        }
     }
 
     async fn try_universe_domain(&self) -> Result<Option<String>> {
@@ -1843,7 +1775,7 @@ pub(crate) mod tests {
         let initial_tag = token_tag.clone();
         mock_creds
             .expect_headers()
-            .times(1)
+            .times(2)
             .in_sequence(&mut seq)
             .withf(|ext| ext.get::<EntityTag>().is_none())
             .returning(move |_| {
@@ -1855,10 +1787,21 @@ pub(crate) mod tests {
         let cached_tag = token_tag.clone();
         mock_creds
             .expect_headers()
-            .times(3)
+            .times(1)
             .in_sequence(&mut seq)
             .withf(move |ext| ext.get::<EntityTag>() == Some(&cached_tag))
             .returning(|_| Ok(CacheableResource::NotModified));
+        mock_creds
+            .expect_headers()
+            .times(1)
+            .in_sequence(&mut seq)
+            .withf(|ext| ext.get::<EntityTag>().is_none())
+            .returning(move |_| {
+                Ok(CacheableResource::New {
+                    entity_tag: token_tag.clone(),
+                    data: test_auth_headers(),
+                })
+            });
 
         let ttl = Duration::from_secs(10);
         let boundary_tag = EntityTag::new();
@@ -1926,6 +1869,31 @@ pub(crate) mod tests {
         let res = creds.headers(ext_with_etag(&caller_tag)).await?;
         assert!(matches!(res, CacheableResource::NotModified), "{res:?}");
         Ok(())
+    }
+
+    #[tokio::test]
+    #[parallel]
+    async fn unexpected_not_modified_is_an_error() {
+        let mut mock_creds = MockCredentials::new();
+        mock_creds
+            .expect_headers()
+            .times(1)
+            .withf(|ext| ext.get::<EntityTag>().is_none())
+            .returning(|_| Ok(CacheableResource::NotModified));
+        let (_tx, rx_header) = watch::channel(None);
+        let access_boundary = AccessBoundary {
+            rx_header,
+            no_boundary_tag: EntityTag::new(),
+            refresh_task: None,
+        };
+        let creds = CredentialsWithAccessBoundary {
+            credentials: Arc::new(mock_creds),
+            access_boundary: Some(Arc::new(access_boundary)),
+            cache: Arc::new(Mutex::new(EntityTagCache::new())),
+        };
+
+        let err = creds.headers(Extensions::new()).await.unwrap_err();
+        assert!(!err.is_transient(), "{err:?}");
     }
 
     /// Makes the tests go faster.
