@@ -33,8 +33,8 @@ use http::{Extensions, HeaderMap, HeaderValue};
 use reqwest::Client;
 use std::clone::Clone;
 use std::fmt::Debug;
-use std::sync::{Arc, OnceLock, Weak};
-use tokio::sync::{Mutex, watch};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
+use tokio::sync::watch;
 use tokio::time::{Duration, Instant, sleep};
 
 // TTL: 6 hours
@@ -255,6 +255,10 @@ impl<T> CredentialsWithAccessBoundary<T>
 where
     T: dynamic::AccessTokenCredentialsProvider + 'static,
 {
+    fn lock_cache(&self) -> MutexGuard<'_, EntityTagCache> {
+        self.cache.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     async fn query_credentials(
         &self,
         inner_tag: &Option<EntityTag>,
@@ -281,10 +285,9 @@ where
             return self.credentials.headers(extensions).await;
         };
 
-        let mut guard = self.cache.lock().await;
         let inner_tag = extensions.get::<EntityTag>().and_then(|caller| {
             let (_, boundary_tag) = access_boundary.latest_header_value_and_entity_tag();
-            guard.matching_creds_tag(caller, &boundary_tag)
+            self.lock_cache().matching_creds_tag(caller, &boundary_tag)
         });
         match self.query_credentials(&inner_tag, extensions).await? {
             CacheableResource::NotModified if inner_tag.is_some() => {
@@ -302,7 +305,7 @@ where
                     headers.insert(TRUST_BOUNDARY_HEADER, value);
                 }
                 Ok(CacheableResource::New {
-                    entity_tag: guard.composite_tag(creds_tag, boundary_tag),
+                    entity_tag: self.lock_cache().composite_tag(creds_tag, boundary_tag),
                     data: headers,
                 })
             }
@@ -1211,7 +1214,7 @@ pub(crate) mod tests {
         let creds = CredentialsWithAccessBoundary {
             credentials: Arc::new(mock_creds),
             access_boundary: Some(Arc::new(access_boundary)),
-            cache: Arc::new(tokio::sync::Mutex::new(EntityTagCache::new())),
+            cache: Arc::new(Mutex::new(EntityTagCache::new())),
         };
 
         // First call - no tag yet
@@ -1894,6 +1897,55 @@ pub(crate) mod tests {
 
         let err = creds.headers(Extensions::new()).await.unwrap_err();
         assert!(!err.is_transient(), "{err:?}");
+    }
+
+    #[derive(Debug)]
+    struct BarrierCredentials(tokio::sync::Barrier);
+
+    impl CredentialsProvider for BarrierCredentials {
+        async fn headers(&self, _extensions: Extensions) -> Result<CacheableResource<HeaderMap>> {
+            self.0.wait().await;
+            Ok(CacheableResource::New {
+                entity_tag: EntityTag::default(),
+                data: test_auth_headers(),
+            })
+        }
+    }
+
+    impl AccessTokenCredentialsProvider for BarrierCredentials {
+        async fn access_token(&self) -> Result<AccessToken> {
+            unreachable!("only headers() is used in this test")
+        }
+    }
+
+    #[tokio::test]
+    #[parallel]
+    async fn headers_does_not_hold_lock_across_await() -> TestResult {
+        let (_tx, rx_header) = watch::channel(None);
+        let access_boundary = AccessBoundary {
+            rx_header,
+            no_boundary_tag: EntityTag::new(),
+            refresh_task: None,
+        };
+        // Neither call completes until both are inside the inner credentials.
+        let creds = CredentialsWithAccessBoundary {
+            credentials: Arc::new(BarrierCredentials(tokio::sync::Barrier::new(2))),
+            access_boundary: Some(Arc::new(access_boundary)),
+            cache: Arc::new(Mutex::new(EntityTagCache::new())),
+        };
+
+        let (r1, r2) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(
+                creds.headers(Extensions::new()),
+                creds.headers(Extensions::new()),
+            )
+        })
+        .await?;
+        let (tag1, headers1) = expect_new_headers(r1?);
+        let (tag2, headers2) = expect_new_headers(r2?);
+        assert_eq!(tag1, tag2);
+        assert_eq!(headers1, headers2);
+        Ok(())
     }
 
     /// Makes the tests go faster.
