@@ -17,6 +17,7 @@ use google_cloud_rpc::model::ErrorInfo;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
+use std::str::FromStr;
 
 /// The [Status] type defines a logical error model that is suitable for
 /// different programming environments, including REST APIs and RPC APIs. Each
@@ -295,10 +296,9 @@ impl std::fmt::Display for Code {
     }
 }
 
-#[allow(clippy::try_from_instead_of_from_str)] // Kept for semver compatibility.
-impl std::convert::TryFrom<&str> for Code {
-    type Error = String;
-    fn try_from(value: &str) -> std::result::Result<Code, Self::Error> {
+impl FromStr for Code {
+    type Err = String;
+    fn from_str(value: &str) -> std::result::Result<Code, Self::Err> {
         match value {
             "OK" => Ok(Code::Ok),
             "CANCELLED" => Ok(Code::Cancelled),
@@ -319,6 +319,13 @@ impl std::convert::TryFrom<&str> for Code {
             "UNAUTHENTICATED" => Ok(Code::Unauthenticated),
             _ => Err(format!("unknown status code value {value}")),
         }
+    }
+}
+
+impl std::convert::TryFrom<&str> for Code {
+    type Error = <Self as FromStr>::Err;
+    fn try_from(value: &str) -> std::result::Result<Code, Self::Error> {
+        value.parse()
     }
 }
 
@@ -1083,6 +1090,7 @@ mod tests {
     #[test_case("UNAUTHENTICATED")]
     fn code_roundtrip(input: &str) -> Result<()> {
         let code = Code::try_from(input).unwrap();
+        assert_eq!(input.parse(), Ok(code));
         let output = String::from(code);
         assert_eq!(output.as_str(), input.to_string());
         assert_eq!(&format!("{code}"), input);

@@ -353,6 +353,31 @@ impl From<Timestamp> for String {
     }
 }
 
+/// Parses the string representation of a timestamp into a [Timestamp].
+///
+/// # Example
+/// ```
+/// # use google_cloud_wkt::{Timestamp, TimestampError};
+/// let ts: Timestamp = "2025-05-16T09:46:12.500Z".parse()?;
+/// assert_eq!(ts.seconds(), 1747388772);
+/// assert_eq!(ts.nanos(), 500_000_000);
+/// # Ok::<(), TimestampError>(())
+/// ```
+impl std::str::FromStr for Timestamp {
+    type Err = TimestampError;
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        let odt = time::OffsetDateTime::parse(value, &Rfc3339)
+            .map_err(|e| TimestampError::Deserialize(e.into()))?;
+        let nanos_since_epoch = odt.unix_timestamp_nanos();
+        let seconds = (nanos_since_epoch / NS) as i64;
+        let nanos = (nanos_since_epoch % NS) as i32;
+        if nanos < 0 {
+            return Timestamp::new(seconds - 1, Self::NS + nanos);
+        }
+        Timestamp::new(seconds, nanos)
+    }
+}
+
 /// Converts the string representation of a timestamp to [Timestamp].
 ///
 /// # Example
@@ -363,19 +388,10 @@ impl From<Timestamp> for String {
 /// assert_eq!(ts.nanos(), 500_000_000);
 /// # Ok::<(), anyhow::Error>(())
 /// ```
-#[allow(clippy::try_from_instead_of_from_str)] // Kept for semver compatibility.
 impl TryFrom<&str> for Timestamp {
-    type Error = TimestampError;
+    type Error = <Self as std::str::FromStr>::Err;
     fn try_from(value: &str) -> Result<Self, Self::Error> {
-        let odt = time::OffsetDateTime::parse(value, &Rfc3339)
-            .map_err(|e| TimestampError::Deserialize(e.into()))?;
-        let nanos_since_epoch = odt.unix_timestamp_nanos();
-        let seconds = (nanos_since_epoch / NS) as i64;
-        let nanos = (nanos_since_epoch % NS) as i32;
-        if nanos < 0 {
-            return Timestamp::new(seconds - 1, Self::NS + nanos);
-        }
-        Timestamp::new(seconds, nanos)
+        value.parse()
     }
 }
 
@@ -768,7 +784,9 @@ mod tests {
         let input = "2025-05-16T18:00:00Z".to_string();
         let a = Timestamp::try_from(input.as_str())?;
         let b = Timestamp::try_from(&input)?;
+        let c: Timestamp = input.parse()?;
         assert_eq!(a, b);
+        assert_eq!(a, c);
         Ok(())
     }
 

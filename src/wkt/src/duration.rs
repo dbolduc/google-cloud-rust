@@ -273,20 +273,19 @@ impl From<Duration> for String {
     }
 }
 
-/// Converts the string representation of a duration to [Duration].
+/// Parses the string representation of a duration into a [Duration].
 ///
 /// # Example
 /// ```
 /// # use google_cloud_wkt::{Duration, DurationError};
-/// let d = Duration::try_from("12.34s")?;
+/// let d: Duration = "12.34s".parse()?;
 /// assert_eq!(d.seconds(), 12);
 /// assert_eq!(d.nanos(), 340_000_000);
 /// # Ok::<(), DurationError>(())
 /// ```
-#[allow(clippy::try_from_instead_of_from_str)] // Kept for semver compatibility.
-impl TryFrom<&str> for Duration {
-    type Error = DurationError;
-    fn try_from(value: &str) -> Result<Self, Self::Error> {
+impl std::str::FromStr for Duration {
+    type Err = DurationError;
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
         if !value.ends_with('s') {
             return Err(DurationError::Deserialize("missing trailing 's'".into()));
         }
@@ -334,6 +333,23 @@ impl TryFrom<&str> for Duration {
 
         // `seconds` has no sign, so `sign * seconds` cannot overflow.
         Duration::new(sign * seconds, sign as i32 * nanos)
+    }
+}
+
+/// Converts the string representation of a duration to [Duration].
+///
+/// # Example
+/// ```
+/// # use google_cloud_wkt::{Duration, DurationError};
+/// let d = Duration::try_from("12.34s")?;
+/// assert_eq!(d.seconds(), 12);
+/// assert_eq!(d.nanos(), 340_000_000);
+/// # Ok::<(), DurationError>(())
+/// ```
+impl TryFrom<&str> for Duration {
+    type Error = <Self as std::str::FromStr>::Err;
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        value.parse()
     }
 }
 
@@ -787,7 +803,9 @@ mod tests {
         let input = "12.750s".to_string();
         let a = Duration::try_from(input.as_str())?;
         let b = Duration::try_from(&input)?;
+        let c: Duration = input.parse()?;
         assert_eq!(a, b);
+        assert_eq!(a, c);
         Ok(())
     }
 
